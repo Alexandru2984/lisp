@@ -277,10 +277,14 @@ output that could exhaust memory while printing."
     (h :permissions-policy "geolocation=(), microphone=(), camera=()")
     (h :strict-transport-security "max-age=63072000; includeSubDomains")
     (h :content-security-policy
+       ;; The two analytics hosts are named here rather than in nginx: this
+       ;; header and nginx's are intersected by the browser, so the stricter
+       ;; one wins and adding them upstream had no effect at all.
        (cl:format nil "default-src 'none'; ~
-                       script-src 'nonce-~a' https://cdnjs.cloudflare.com; ~
+                       script-src 'nonce-~a' https://cdnjs.cloudflare.com https://analytics.micutu.com https://static.cloudflareinsights.com; ~
                        style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; ~
-                       font-src 'self'; img-src 'self' data:; connect-src 'self'; ~
+                       font-src 'self'; img-src 'self' data:; ~
+                       connect-src 'self' https://analytics.micutu.com https://cloudflareinsights.com; ~
                        base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
                   nonce))))
 
@@ -293,10 +297,6 @@ output that could exhaust memory while printing."
     (call-next-method)))
 
 ;; HTML Form Auth Handlers
-(defun check-auth ()
-  (unless (hunchentoot:session-value 'authenticated)
-    (hunchentoot:redirect "/login" :add-session-id nil)))
-
 (defun check-api-auth ()
   (unless (hunchentoot:session-value 'authenticated)
     (setf (hunchentoot:return-code*) 401)
@@ -372,14 +372,42 @@ output that could exhaust memory while printing."
       (hunchentoot:remove-session session)))
   (hunchentoot:redirect "/login" :add-session-id nil))
 
-;; Main App UI
-(hunchentoot:define-easy-handler (home-page :uri "/") ()
-  (check-auth)
+;; Public landing for a signed-out visitor (and for search engines): no
+;; app internals, just enough to explain the domain and offer sign-in.
+;; Indexable by omission — no noindex meta/header, unlike /login below,
+;; which stays noindex since it is a functional form, not a destination.
+(defun render-public-landing ()
   (setf (hunchentoot:content-type*) "text/html")
   (format nil "<!DOCTYPE html>
 <html lang='en' data-theme='dark'>
 <head>
     <meta charset='UTF-8'>
+    <meta name='viewport' content='width=device-width, initial-scale=1'>
+    <meta name='description' content='Personal project. This area requires sign-in.'>
+    <title>&#955; lisp.micutu.com</title>
+    <link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/@picocss/pico@1.5.13/css/pico.min.css' integrity='sha384-Igjx5rLo1oJuDlq1Ls6uECey1nXahm4j4GoF8ixTon9zxdse6QkdsFelFYk8j7rI' crossorigin='anonymous'>
+    <style>
+        body { display: flex; align-items: center; justify-content: center; height: 100vh; text-align: center; }
+        .card { padding: 2rem; max-width: 420px; }
+    </style>
+</head>
+<body>
+    <div class='card'>
+        <h1>&#955; lisp.micutu.com</h1>
+        <p>Personal project. This area requires sign-in.</p>
+        <a href='/login' role='button'>Sign in</a>
+    </div>
+</body>
+</html>"))
+
+;; Main App UI (authenticated only)
+(defun render-control-center ()
+  (setf (hunchentoot:content-type*) "text/html")
+  (format nil "<!DOCTYPE html>
+<html lang='en' data-theme='dark'>
+<head>
+    <meta charset='UTF-8'>
+    <meta name='robots' content='noindex, nofollow'>
     <title>Lisp Control Center</title>
     <link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/@picocss/pico@1.5.13/css/pico.min.css' integrity='sha384-Igjx5rLo1oJuDlq1Ls6uECey1nXahm4j4GoF8ixTon9zxdse6QkdsFelFYk8j7rI' crossorigin='anonymous'>
     <link rel='stylesheet' href='https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.2/codemirror.min.css' integrity='sha384-zaeBlB/vwYsDRSlFajnDd7OydJ0cWk+c2OWybl3eSUf6hW2EbhlCsQPqKr3gkznT' crossorigin='anonymous'>
@@ -472,6 +500,11 @@ output that could exhaust memory while printing."
     </script>
 </body>
 </html>" *csp-nonce* (ensure-csrf-token)))
+
+(hunchentoot:define-easy-handler (home-page :uri "/") ()
+  (if (hunchentoot:session-value 'authenticated)
+      (render-control-center)
+      (render-public-landing)))
 
 ;; API Handlers
 (hunchentoot:define-easy-handler (api-eval :uri "/api/eval") (expr)
