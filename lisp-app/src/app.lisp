@@ -1,579 +1,280 @@
 (in-package :cl-user)
-
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (ql:quickload '(:hunchentoot :alexandria :cl-json)))
-
-;; Load config relative to this file so the project is portable (CI, clones).
-(load (merge-pathnames "../config/config.lisp"
-                       (or *load-pathname* *default-pathname-defaults*)))
-
-(defpackage :safe-sandbox
-  (:use)
-  (:import-from :cl
-                :+ :- :* :/ := :< :> :<= :>= :/=
-                :1+ :1- :abs :max :min :mod :rem
-                :sin :cos :tan :exp :log :sqrt
-                :car :cdr :cons :list :append :length
-                :mapcar :mapc :reduce :remove :remove-if :remove-if-not
-                :print :princ :prin1 :terpri
-                :defun :let :let* :if :cond :when :unless :case :quote
-                :lambda :funcall :apply :progn :loop :dotimes :dolist
-                :t :nil
-                :string :string= :string-equal :concatenate
-                :arithmetic-error :type-error :error :condition)
-  (:export :safe-eval :redefine-function :get-functions :restore-functions))
-
-(in-package :cl-user)
-
-(defvar *sandbox-package* (find-package :safe-sandbox))
-(defvar *custom-functions* (make-hash-table :test 'equal))
-
-;; --- SECURITY LAYER ---
-
-;; Validate that every symbol in the AST belongs strictly to the sandbox or keywords.
-;; This PREVENTS package-prefix attacks like (uiop:run-program "ls").
-(defun safe-symbol-p (sym)
-  (cond
-    ((null (symbol-package sym)) t) ; uninterned symbols
-    ((eq (symbol-package sym) (find-package :keyword)) t)
-    ((typep sym 'boolean) t)
-    (t (multiple-value-bind (found status) (find-symbol (symbol-name sym) *sandbox-package*)
-         (and found (eq found sym))))))
-
-;; AST Walker that deeply validates all forms before evaluation.
-(defun safe-form-p (form &optional visited)
-  (cond
-    ((member form visited) (error "Security violation: Circular structures not allowed!"))
-    ((symbolp form) (safe-symbol-p form))
-    ((consp form)
-     (and (safe-form-p (car form) (cons form visited))
-          (safe-form-p (cdr form) (cons form visited))))
-    (t t))) ; strings, numbers are natively safe
-
-;; --- Safe FORMAT -------------------------------------------------------
-;; cl:format's ~/name/ directive calls an arbitrary function whose name comes
-;; from the *control string* (not from a symbol the AST walker can see), and
-;; ~? recursively formats with a control string taken from the arguments.
-;; Both bypass the symbol whitelist, so the sandbox exposes this wrapper
-;; instead of cl:format and refuses those two directives.
-(defun format-directive-chars (control)
-  "List the dispatch character of every ~ directive in CONTROL, skipping
-prefix parameters and the : @ modifiers."
-  (let ((chars '()) (i 0) (n (length control)))
-    (loop while (< i n) do
-      (cond
-        ((char= (char control i) #\~)
-         (incf i)
-         (loop while (< i n) do
-           (let ((c (char control i)))
-             (cond
-               ((char= c #\') (incf i 2))   ; 'x quoted-char parameter
-               ((or (digit-char-p c)
-                    (member c '(#\, #\: #\@ #\- #\+ #\# #\v #\V)))
-                (incf i))
-               (t (return)))))
-         (when (< i n)
-           (push (char-downcase (char control i)) chars)
-           (incf i)))
-        (t (incf i))))
-    (nreverse chars)))
-
-(defun format-control-safe-p (control)
-  (notany (lambda (d) (member d '(#\/ #\?))) (format-directive-chars control)))
-
-(defun safe-sandbox::format (destination control &rest args)
-  (unless (stringp control)
-    (error "Sandbox: format control must be a string."))
-  (unless (format-control-safe-p control)
-    (error "Security violation: format ~~/ and ~~? directives are not allowed."))
-  (apply #'cl:format destination control args))
-
-(defun truncate-output (string)
-  (if (> (length string) *max-output-bytes*)
-      (concatenate 'string (subseq string 0 *max-output-bytes*) " ...[truncated]")
-      string))
-
-(defun render-result (result)
-  "Print RESULT to a size-bounded string; guards against huge/deep/circular
-output that could exhaust memory while printing."
-  (let ((*print-circle* t)
-        (*print-length* 10000)
-        (*print-level* 100)
-        (*package* *sandbox-package*)
-        (*read-eval* nil))
-    (truncate-output (prin1-to-string result))))
-
-(defun save-functions ()
-  (with-open-file (out *data-file*
-                       :direction :output
-                       :if-exists :supersede
-                       :if-does-not-exist :create)
-    (let ((data nil))
-      (maphash (lambda (k v) (push (list k v) data)) *custom-functions*)
-      (format out "~S" data))))
-
-(defun safe-sandbox:redefine-function (name body &optional (skip-save nil))
-  ;; Cap the name length before interning so we cannot be made to intern a
-  ;; multi-megabyte symbol name.
-  (when (or (null name) (> (length name) *max-name-length*))
-    (error "Security violation: invalid or over-long function name!"))
-  (let* ((*package* *sandbox-package*)
-         (*read-eval* nil)
-         (sym (intern (string-upcase name) *sandbox-package*)))
-    ;; 1. Prevent redefining core Common Lisp features
-    (when (eq (symbol-package sym) (find-package :cl))
-      (error "Security violation: Cannot redefine standard Common Lisp symbols!"))
-    ;; 2. Cap the number of stored functions (unbounded growth = DoS).
-    (when (and (null (nth-value 1 (gethash name *custom-functions*)))
-               (>= (hash-table-count *custom-functions*) *max-functions*))
-      (error "Limit reached: too many stored functions!"))
-    ;; 3. Prevent malicious code injection inside the function
-    (unless (safe-form-p body)
-      (error "Security violation: Unauthorized external symbols in function body!"))
-
-    (eval `(defun ,sym () ,body))
-    (setf (gethash name *custom-functions*) body)
-    (unless skip-save (save-functions))
-    name))
-
-(defun safe-sandbox:restore-functions ()
-  (when (probe-file *data-file*)
-    (with-open-file (in *data-file*)
-      ;; Never honour #. (read-eval) when loading persisted data.
-      (let* ((*read-eval* nil)
-             (data (read in nil)))
-        (dolist (item data)
-          (destructuring-bind (name body) item
-            (handler-case
-                (safe-sandbox:redefine-function name body t)
-              (error (c) (format t "Failed to restore ~a: ~a~%" name c)))))))))
-
-(defun safe-sandbox:get-functions ()
-  (let ((funcs nil))
-    (maphash (lambda (k v) 
-               (push (cl-json:make-object (list (cons "name" k) (cons "body" (format nil "~S" v))) nil) funcs))
-             *custom-functions*)
-    funcs))
-
-(defun safe-sandbox:safe-eval (expr)
-  ;; Ensure we parse the string securely without #. macro support
-  (unless (safe-form-p expr)
-    (error "Security violation: Unauthorized external symbols detected!"))
-  (let ((*package* *sandbox-package*)
-        (*read-eval* nil))
-    (sb-ext:with-timeout *eval-timeout*
-      (eval expr))))
-
-
-;; --- WEB SERVER LAYER ---
+(eval-when (:load-toplevel :execute)
+  (ql:quickload '(:hunchentoot :alexandria :cl-json) :silent t))
+(load (merge-pathnames "../config/config.lisp" *load-truename*))
+(load (merge-pathnames "runtime.lisp" *load-truename*))
 
 (defvar *acceptor* nil)
-(defvar *port* 8093)
+(defvar *custom-functions* (make-hash-table :test 'equal))
+(defvar *state-lock* (sb-thread:make-mutex :name "library"))
+(defvar *rate-lock* (sb-thread:make-mutex :name "rates"))
+(defvar *rates* (make-hash-table :test 'equal))
+(defvar *execution-slots* (sb-thread:make-semaphore :count 2))
 
-;; Compare two strings without an early-exit so the time taken does not
-;; reveal how many leading characters matched (mitigates timing oracles
-;; against the credentials).
+(defun obj (&rest pairs)
+  (loop for (key value) on pairs by #'cddr collect (cons key value)))
+(defun json-response (value &optional (code 200))
+  (setf (hunchentoot:return-code*) code
+        (hunchentoot:content-type*) "application/json; charset=utf-8")
+  (cl-json:encode-json-to-string value))
+(defun fail-request (code message)
+  (hunchentoot:abort-request-handler (json-response (obj "error" message) code)))
+(defun require-method (method)
+  (unless (eq (hunchentoot:request-method*) method)
+    (setf (hunchentoot:header-out :allow) (symbol-name method))
+    (fail-request 405 "Method not allowed.")))
 (defun constant-time-equal (a b)
-  (let* ((a (string (or a ""))) (b (string (or b "")))
-         (la (length a)) (lb (length b))
-         (acc (logxor la lb)))
+  (let* ((a (or a "")) (b (or b "")) (la (length a)) (lb (length b)) (acc (logxor la lb)))
     (dotimes (i (max la lb))
-      (setf acc (logior acc
-                        (logxor (if (< i la) (char-code (char a i)) 0)
-                                (if (< i lb) (char-code (char b i)) 0)))))
+      (setf acc (logior acc (logxor (if (< i la) (char-code (char a i)) 0)
+                                  (if (< i lb) (char-code (char b i)) 0)))))
     (zerop acc)))
-
-;; Hunchentoot only marks the session cookie HttpOnly by default. Re-emit it
-;; with Secure (HTTPS-only) and SameSite=Strict (blocks cross-site sends, a
-;; baseline CSRF defence) once the user is authenticated.
-(defun harden-session-cookie (session)
-  (hunchentoot:set-cookie (hunchentoot:session-cookie-name hunchentoot:*acceptor*)
-                          :value (hunchentoot:session-cookie-value session)
-                          :path "/"
-                          :http-only t
-                          :secure t
-                          :same-site "Strict"))
-
-;; --- DEFENSE-IN-DEPTH LAYER --------------------------------------------
-
-;; Cryptographically strong random hex token (CSPRNG via /dev/urandom),
-;; used for CSP nonces and CSRF tokens. cl:random is NOT suitable here.
-(defun random-token (&optional (bytes 16))
-  (with-open-file (u "/dev/urandom" :element-type '(unsigned-byte 8))
-    (let ((buf (make-array bytes :element-type '(unsigned-byte 8))))
-      (read-sequence buf u)
-      (with-output-to-string (s)
-        (loop for b across buf do (cl:format s "~(~2,'0x~)" b))))))
-
-;; --- Logging (sanitized, ISO 8601, never breaks a request) ---
-(defun iso-timestamp (&optional (ut (get-universal-time)))
-  (multiple-value-bind (s m h d mon y) (decode-universal-time ut 0)
-    (cl:format nil "~4,'0d-~2,'0d-~2,'0dT~2,'0d:~2,'0d:~2,'0dZ" y mon d h m s)))
-
-(defun sanitize-log (value &optional (max 500))
-  "Drop control characters (prevents log injection) and bound the length."
-  (let ((s (remove-if (lambda (c) (< (char-code c) 32)) (string value))))
-    (if (> (length s) max) (subseq s 0 max) s)))
-
-(defun log-path (name)
-  (concatenate 'string (string-right-trim "/" *log-dir*) "/" name))
-
-(defun log-event (filename fmt &rest args)
+(defun random-token (&optional (bytes 32))
+  (with-open-file (s "/dev/urandom" :element-type '(unsigned-byte 8))
+    (let ((buffer (make-array bytes :element-type '(unsigned-byte 8))))
+      (unless (= bytes (read-sequence buffer s)) (error "Random source failed."))
+      (format nil "~(~{~2,'0x~}~)" (coerce buffer 'list)))))
+(defun sanitize-log (value &optional (max 160))
+  (let ((s (remove-if (lambda (c) (or (< (char-code c) 32) (= (char-code c) 127))) (princ-to-string value))))
+    (subseq s 0 (min (length s) max))))
+(defun log-path (name) (merge-pathnames name (pathname (concatenate 'string (string-right-trim "/" *log-dir*) "/"))))
+(defun log-event (kind &optional (detail ""))
   (handler-case
-      (with-open-file (log (log-path filename)
-                           :direction :output :if-exists :append :if-does-not-exist :create)
-        (cl:format log "[~a] ~a~%" (iso-timestamp) (apply #'cl:format nil fmt args)))
+      (with-open-file (s (log-path "security.log") :direction :output :if-exists :append :if-does-not-exist :create)
+        (format s "~d ~a ~a~%" (get-universal-time) (sanitize-log kind) (sanitize-log detail)))
     (error () nil)))
-
-;; --- Real client IP (behind Cloudflare + Nginx) ---
+(defun plausible-ip-p (s)
+  (and s (<= 2 (length s) 45) (some #'digit-char-p s)
+       (every (lambda (c) (find c "0123456789abcdefABCDEF.:")) s)))
 (defun client-ip ()
-  (or (hunchentoot:header-in* :cf-connecting-ip)
-      (hunchentoot:header-in* :x-real-ip)
-      (ignore-errors (hunchentoot:real-remote-addr))
-      "unknown"))
-
-;; --- Per-IP login throttling (thread-safe) ---
-(defvar *login-attempts* (make-hash-table :test 'equal))
-(defvar *login-lock* (sb-thread:make-mutex :name "login-attempts"))
-
-(defun login-locked-p (ip)
-  (sb-thread:with-mutex (*login-lock*)
-    (let ((entry (gethash ip *login-attempts*)))
-      (and entry
-           (>= (car entry) *login-max-attempts*)
-           (< (get-universal-time) (cdr entry))))))
-
-(defun register-login-failure (ip)
-  (sb-thread:with-mutex (*login-lock*)
-    (let* ((now (get-universal-time))
-           (entry (gethash ip *login-attempts*))
-           (count (if (and entry (< now (cdr entry))) (1+ (car entry)) 1)))
-      (setf (gethash ip *login-attempts*) (cons count (+ now *login-lockout-secs*))))))
-
-(defun clear-login-failures (ip)
-  (sb-thread:with-mutex (*login-lock*)
-    (remhash ip *login-attempts*)))
-
-;; --- CSRF tokens (synchronizer pattern; SameSite=Strict is the first line) ---
+  (let ((remote (hunchentoot:remote-addr*)) (forwarded (hunchentoot:header-in* :x-real-ip)))
+    (if (and (member remote *trusted-proxy-addresses* :test #'string=) (plausible-ip-p forwarded)) forwarded remote)))
+(defun take-rate (key limit window)
+  "Fixed windows, bounded table; refusing new identities when full is fail closed."
+  (sb-thread:with-mutex (*rate-lock*)
+    (let ((now (get-universal-time)))
+      (maphash (lambda (k v) (when (<= (cdr v) now) (remhash k *rates*))) *rates*)
+      (let ((entry (gethash key *rates*)))
+        (unless entry
+          (when (>= (hash-table-count *rates*) 4096) (return-from take-rate nil))
+          (setf entry (cons 0 (+ now window)) (gethash key *rates*) entry))
+        (<= (incf (car entry)) limit)))))
+(defun rate-limit (bucket limit window)
+  (unless (take-rate (cons bucket (client-ip)) limit window)
+    (setf (hunchentoot:header-out :retry-after) (princ-to-string window))
+    (fail-request 429 "Too many requests. Please wait and try again.")))
+(defun authenticated-p () (hunchentoot:session-value 'authenticated))
+(defun check-api-auth () (unless (authenticated-p) (fail-request 401 "Sign in to use the private library.")))
 (defun ensure-csrf-token ()
   (or (hunchentoot:session-value 'csrf-token)
-      (setf (hunchentoot:session-value 'csrf-token) (random-token 32))))
-
+      (setf (hunchentoot:session-value 'csrf-token) (random-token))))
+(defun check-origin ()
+  (let ((origin (hunchentoot:header-in* :origin)))
+    (when (and origin (not (string= origin *public-origin*))) (fail-request 403 "Origin not allowed."))))
 (defun check-csrf ()
-  (let ((sent (hunchentoot:header-in* :x-csrf-token))
-        (expected (hunchentoot:session-value 'csrf-token)))
-    (unless (and expected sent (constant-time-equal sent expected))
-      (setf (hunchentoot:return-code*) 403)
-      (hunchentoot:abort-request-handler "CSRF token invalid"))))
-
-;; --- Security headers on every response (set before the handler runs) ---
-(defvar *csp-nonce* nil)
-
-(defun set-security-headers (nonce)
-  (flet ((h (name val) (setf (hunchentoot:header-out name) val)))
-    (h :x-content-type-options "nosniff")
-    (h :x-frame-options "DENY")
-    (h :referrer-policy "no-referrer")
-    (h :permissions-policy "geolocation=(), microphone=(), camera=()")
-    (h :strict-transport-security "max-age=63072000; includeSubDomains")
-    (h :content-security-policy
-       ;; The two analytics hosts are named here rather than in nginx: this
-       ;; header and nginx's are intersected by the browser, so the stricter
-       ;; one wins and adding them upstream had no effect at all.
-       (cl:format nil "default-src 'none'; ~
-                       script-src 'nonce-~a' https://cdnjs.cloudflare.com https://analytics.micutu.com https://static.cloudflareinsights.com; ~
-                       style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; ~
-                       font-src 'self'; img-src 'self' data:; ~
-                       connect-src 'self' https://analytics.micutu.com https://cloudflareinsights.com; ~
-                       base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
-                  nonce))))
+  (check-origin)
+  (let ((expected (hunchentoot:session-value 'csrf-token))
+        (sent (or (hunchentoot:header-in* :x-csrf-token) (hunchentoot:post-parameter "csrf"))))
+    (unless (and expected sent (constant-time-equal sent expected)) (fail-request 403 "Session token invalid. Reload the page."))))
+(defun set-secure-cookie (name value)
+  (hunchentoot:set-cookie name :value value :path "/" :http-only t :secure t :same-site "Strict"))
+(defun harden-session-cookie (session)
+  (set-secure-cookie (hunchentoot:session-cookie-name hunchentoot:*acceptor*) (hunchentoot:session-cookie-value session)))
+(defun login-token ()
+  (let ((old (hunchentoot:cookie-in "__Host-lisp-login")))
+    (if (and old (= (length old) 64) (every (lambda (c) (digit-char-p c 16)) old)) old
+        (let ((token (random-token))) (set-secure-cookie "__Host-lisp-login" token) token))))
+(defun check-login-csrf ()
+  (check-origin)
+  (let ((cookie (hunchentoot:cookie-in "__Host-lisp-login")) (sent (hunchentoot:post-parameter "csrf")))
+    (unless (and cookie sent (= (length sent) 64) (constant-time-equal cookie sent))
+      (fail-request 403 "Login token invalid. Reload the sign-in page."))))
 
 (defclass lisp-acceptor (hunchentoot:easy-acceptor) ())
-
+(defmethod hunchentoot:session-verify :around ((request hunchentoot:request))
+  (if (typep hunchentoot:*acceptor* 'lisp-acceptor)
+      (when (hunchentoot:cookie-in "__Host-lisp-session" request) (call-next-method))
+      (call-next-method)))
+(defmethod hunchentoot:session-cookie-name ((acceptor lisp-acceptor)) "__Host-lisp-session")
 (defmethod hunchentoot:acceptor-dispatch-request :around ((acceptor lisp-acceptor) request)
   (declare (ignore request))
-  (let ((*csp-nonce* (random-token 16)))
-    (set-security-headers *csp-nonce*)
-    (call-next-method)))
+  (setf (hunchentoot:header-out :x-content-type-options) "nosniff"
+        (hunchentoot:header-out :x-frame-options) "DENY"
+        (hunchentoot:header-out :referrer-policy) "no-referrer"
+        (hunchentoot:header-out :permissions-policy) "geolocation=(), microphone=(), camera=()"
+        (hunchentoot:header-out :strict-transport-security) "max-age=31536000"
+        (hunchentoot:header-out :cache-control) "no-store"
+        (hunchentoot:header-out :content-security-policy)
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'")
+  (when (or (search "/api/" (hunchentoot:script-name*)) (authenticated-p) (string= (hunchentoot:script-name*) "/login"))
+    (setf (hunchentoot:header-out :x-robots-tag) "noindex, nofollow"))
+  ;; Inspect framing before easy-handler argument parsing can allocate the body.
+  (when (hunchentoot:header-in* :transfer-encoding) (fail-request 400 "Unsupported request framing."))
+  (let* ((raw (hunchentoot:header-in* :content-length)) (size (and raw (ignore-errors (parse-integer raw)))))
+    (when (and raw (or (null size) (< size 0) (> size *max-body-bytes*))) (fail-request 413 "Request body too large."))
+    (when (eq (hunchentoot:request-method*) :post)
+      (unless size (fail-request 411 "Content-Length required."))
+      (unless (string-equal (first (uiop:split-string (or (hunchentoot:header-in* :content-type) "") :separator ";"))
+                            "application/x-www-form-urlencoded")
+        (fail-request 415 "Use form-encoded requests."))))
+  (handler-case (call-next-method)
+    (lisp-lab:language-error (c) (json-response (obj "error" (lisp-lab:language-message c)) 422))
+    (error () (log-event "INTERNAL-ERROR") (json-response (obj "error" "The request could not be completed.") 500))))
 
-;; HTML Form Auth Handlers
-(defun check-api-auth ()
-  (unless (hunchentoot:session-value 'authenticated)
-    (setf (hunchentoot:return-code*) 401)
-    (hunchentoot:abort-request-handler "Unauthorized")))
+(defun library-snapshot ()
+  (sb-thread:with-mutex (*state-lock*) (loop for d being the hash-values of *custom-functions* collect d)))
+(defun definition-json (d)
+  (obj "name" (lisp-lab:definition-name d) "parameters" (coerce (lisp-lab:definition-parameters d) 'vector)
+       "body" (lisp-lab:definition-source d)))
+(defun persist-library (table)
+  (ensure-directories-exist *data-file*)
+  (let ((temporary (concatenate 'string *data-file* "." (random-token 8) ".tmp")))
+    (unwind-protect
+         (progn
+           (with-open-file (out temporary :direction :output :if-exists :error :external-format :utf-8)
+             (write-string (cl-json:encode-json-to-string
+                            (obj "version" 1 "functions" (coerce (loop for d being the hash-values of table collect (definition-json d)) 'vector))) out)
+             (finish-output out))
+           (uiop:rename-file-overwriting-target temporary *data-file*))
+      (when (probe-file temporary) (delete-file temporary)))))
+(defun source-check (source)
+  (unless (and (stringp source) (<= (length (babel:string-to-octets source :encoding :utf-8)) *max-input-bytes*))
+    (lisp-lab::reject "Source exceeds the 10,000-byte limit."))
+  source)
+(defun prepare-definition (name params source)
+  (let* ((name (lisp-lab:validate-name name))
+         (params (remove "" (uiop:split-string (string-downcase (or params "")) :separator '(#\Space #\Tab #\Newline)) :test #'string=)))
+    (unless (and (<= (length params) 12) (every #'lisp-lab::identifier-p params)
+                 (notany (lambda (p) (member p '("t" "nil") :test #'string=)) params)
+                 (= (length params) (length (remove-duplicates params :test #'string=))))
+      (lisp-lab::reject "Use up to 12 unique parameter names separated by spaces."))
+    (lisp-lab:make-definition :name name :parameters params :source (source-check source) :forms (lisp-lab:parse-source source))))
+(defun store-definition (definition)
+  (sb-thread:with-mutex (*state-lock*)
+    (let ((next (alexandria:copy-hash-table *custom-functions*)) (name (lisp-lab:definition-name definition)))
+      (when (and (not (gethash name next)) (>= (hash-table-count next) *max-functions*))
+        (lisp-lab::reject "Library limit reached (200 functions)."))
+      (setf (gethash name next) definition)
+      (persist-library next)
+      (setf *custom-functions* next))))
+(defun delete-definition (name)
+  (let ((name (lisp-lab:validate-name name)))
+    (sb-thread:with-mutex (*state-lock*)
+      (let ((next (alexandria:copy-hash-table *custom-functions*)))
+        (unless (remhash name next) (fail-request 404 "Function not found."))
+        (persist-library next) (setf *custom-functions* next)))))
 
-(hunchentoot:define-easy-handler (login-page :uri "/login") (error)
-  (setf (hunchentoot:content-type*) "text/html")
-  (format nil "<!DOCTYPE html>
-<html lang='en' data-theme='dark'>
-<head>
-    <meta charset='UTF-8'>
-    <meta name='robots' content='noindex, nofollow'>
-    <title>Login - Lisp Control Center</title>
-    <link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/@picocss/pico@1.5.13/css/pico.min.css' integrity='sha384-Igjx5rLo1oJuDlq1Ls6uECey1nXahm4j4GoF8ixTon9zxdse6QkdsFelFYk8j7rI' crossorigin='anonymous'>
-    <style>
-        body { display: flex; align-items: center; justify-content: center; height: 100vh; }
-        .login-card { padding: 2rem; width: 100%; max-width: 400px; border: 1px solid #333; border-radius: 8px; box-shadow: 0 4px 6px rgba(0,0,0,0.5); }
-        .error { color: #ff6b6b; margin-bottom: 1rem; font-weight: bold; }
-    </style>
-</head>
-<body>
-    <div class='login-card'>
-        <h2 style='text-align: center'>λ System Login</h2>
-        ~a
-        <form action='/do-login' method='POST'>
-            <label>Username
-                <input type='text' name='username' required>
-            </label>
-            <label>Password
-                <input type='password' name='password' required>
-            </label>
-            <button type='submit'>Authenticate</button>
-        </form>
-    </div>
-</body>
-</html>" (if error "<div class='error'>Invalid credentials!</div>" "")))
+;; One-way legacy migration; legacy text is never read or evaluated by CL.
+;; The old printer emits SAFE-SANDBOX:: prefixes; strip them only outside strings.
+(defun legacy-source (text)
+  (let ((in-string nil) (escaped nil))
+    (with-output-to-string (out)
+      (loop for i from 0 below (length text) for c = (char text i) do
+        (cond
+          (escaped (write-char c out) (setf escaped nil))
+          ((and in-string (char= c #\\)) (write-char c out) (setf escaped t))
+          ((char= c #\") (setf in-string (not in-string)) (write-char c out))
+          ((and (not in-string) (<= (+ i 14) (length text))
+                (string-equal "SAFE-SANDBOX::" text :start2 i :end2 (+ i 14))) (incf i 13))
+          (t (write-char c out)))))))
+(defun restore-library ()
+  (when (probe-file *data-file*)
+    (let* ((text (with-open-file (in *data-file* :external-format :utf-8)
+                   (when (> (file-length in) 2500000) (error "State file is too large."))
+                   (let ((s (make-string (file-length in)))) (subseq s 0 (read-sequence s in)))))
+           (trimmed (string-left-trim '(#\Space #\Newline #\Tab #\Return) text)))
+      (if (and (> (length trimmed) 0) (char= (char trimmed 0) #\{))
+          (let* ((data (cl-json:decode-json-from-string text)) (functions (cdr (assoc :functions data))))
+            (unless (and (eql (cdr (assoc :version data)) 1) (<= (length functions) *max-functions*))
+              (error "Unsupported state file."))
+            (dolist (entry functions)
+              (let ((d (prepare-definition (cdr (assoc :name entry))
+                                          (format nil "~{~a~^ ~}" (cdr (assoc :parameters entry))) (cdr (assoc :body entry)))))
+                (setf (gethash (lisp-lab:definition-name d) *custom-functions*) d))))
+          ;; Legacy files are small in this installation. Keep the original file
+          ;; unchanged until an authenticated library change commits JSON state.
+          (let ((forms (lisp-lab:parse-source (legacy-source text))))
+            (unless (= (length forms) 1) (error "Invalid legacy state."))
+            (dolist (entry (first forms))
+              (handler-case
+                  (let ((d (prepare-definition (first entry) "" (lisp-lab:render-value (second entry)))))
+                    (setf (gethash (lisp-lab:definition-name d) *custom-functions*) d))
+                (lisp-lab:language-error () (log-event "LEGACY-DEFINITION-REJECTED")))))))))
 
-(hunchentoot:define-easy-handler (do-login :uri "/do-login") (username password)
-  (let ((ip (client-ip)))
-    (cond
-      ;; Throttle brute-force attempts per IP.
-      ((login-locked-p ip)
-       (log-event "security.log" "LOGIN locked-out ip=~a" (sanitize-log ip))
-       (setf (hunchentoot:return-code*) 429
-             (hunchentoot:content-type*) "text/plain")
-       "Too many failed attempts. Please try again later.")
-      (t
-       ;; Evaluate both checks unconditionally so a wrong username and a wrong
-       ;; password are indistinguishable by timing.
-       (let ((user-ok (constant-time-equal username *auth-user*))
-             (pass-ok (constant-time-equal password *auth-pass*)))
-         (cond
-           ((and user-ok pass-ok)
-            (clear-login-failures ip)
-            (let ((session (hunchentoot:start-session)))
-              ;; Rotate the session id on login to defeat session fixation.
-              (hunchentoot:regenerate-session-cookie-value session)
-              (setf (hunchentoot:session-value 'authenticated) t)
-              (ensure-csrf-token)
-              (harden-session-cookie session)
-              (log-event "security.log" "LOGIN success ip=~a" (sanitize-log ip))
-              (hunchentoot:redirect "/" :add-session-id nil)))
-           (t
-            (register-login-failure ip)
-            (log-event "security.log" "LOGIN failure ip=~a user=~a"
-                       (sanitize-log ip) (sanitize-log (or username "")))
-            (hunchentoot:redirect "/login?error=1" :add-session-id nil))))))))
+(defun run-expression (source &optional private)
+  (source-check source)
+  (unless (take-rate "global-eval" 240 60) (fail-request 429 "Evaluator capacity reached. Please wait a minute."))
+  (unless (sb-thread:try-semaphore *execution-slots*) (fail-request 503 "Evaluator busy. Please try again shortly."))
+  (unwind-protect
+       (let ((lisp-lab:*step-limit* (if private 30000 12000)) (lisp-lab:*time-limit* *eval-timeout*))
+         (lisp-lab:execute source (when private (library-snapshot))))
+    (sb-thread:signal-semaphore *execution-slots*)))
+(defun result-json (result)
+  (obj "result" (getf result :result) "stdout" (getf result :stdout)
+       "steps" (getf result :steps) "elapsedMs" (getf result :elapsed-ms)))
+(defun replace-text (text marker value)
+  (with-output-to-string (out)
+    (loop with start = 0 for pos = (search marker text :start2 start) do
+      (write-string text out :start start :end pos)
+      (unless pos (return)) (write-string value out) (setf start (+ pos (length marker))))))
+(defun render-template (name &optional (csrf ""))
+  (setf (hunchentoot:content-type*) "text/html; charset=utf-8")
+  (let ((file (merge-pathnames (concatenate 'string "static/" name) *app-root*)))
+    (if (probe-file file) (replace-text (uiop:read-file-string file) "{{CSRF}}" csrf)
+        "<!doctype html><html lang='en'><meta name='viewport' content='width=device-width'><title>Lisp Lab</title><h1>Lisp Lab</h1><p>Interactive Common Lisp playground.</p></html>")))
 
+(hunchentoot:define-easy-handler (home-page :uri "/") () (require-method :get) (render-template "index.html"))
+(hunchentoot:define-easy-handler (workspace-page :uri "/workspace") ()
+  (require-method :get)
+  (unless (authenticated-p) (hunchentoot:redirect "/login" :add-session-id nil))
+  (render-template "workspace.html" (ensure-csrf-token)))
+(hunchentoot:define-easy-handler (login-page :uri "/login") ()
+  (require-method :get) (rate-limit "login-page" 30 60) (render-template "login.html" (login-token)))
+(hunchentoot:define-easy-handler (do-login :uri "/do-login") ()
+  (require-method :post) (rate-limit "login" *login-max-attempts* *login-lockout-secs*) (check-login-csrf)
+  (let ((user (hunchentoot:post-parameter "username")) (pass (hunchentoot:post-parameter "password")))
+    (let ((u (constant-time-equal user *auth-user*)) (p (constant-time-equal pass *auth-pass*)))
+      (if (and u p)
+          (let ((session (hunchentoot:start-session)))
+            (hunchentoot:regenerate-session-cookie-value session)
+            (setf (hunchentoot:session-value 'authenticated) t (hunchentoot:session-value 'csrf-token) (random-token))
+            (harden-session-cookie session) (log-event "LOGIN-SUCCESS" (client-ip))
+            (hunchentoot:redirect "/workspace" :add-session-id nil))
+          (progn (log-event "LOGIN-FAILURE" (client-ip)) (hunchentoot:redirect "/login?error=1" :add-session-id nil))))))
 (hunchentoot:define-easy-handler (do-logout :uri "/logout") ()
-  ;; Fully invalidate the session server-side, not just the flag.
-  (let ((session (hunchentoot:session hunchentoot:*request*)))
-    (when session
-      (hunchentoot:remove-session session)))
-  (hunchentoot:redirect "/login" :add-session-id nil))
-
-;; Public landing for a signed-out visitor (and for search engines): no
-;; app internals, just enough to explain the domain and offer sign-in.
-;; Indexable by omission — no noindex meta/header, unlike /login below,
-;; which stays noindex since it is a functional form, not a destination.
-(defun render-public-landing ()
-  (setf (hunchentoot:content-type*) "text/html")
-  (format nil "<!DOCTYPE html>
-<html lang='en' data-theme='dark'>
-<head>
-    <meta charset='UTF-8'>
-    <meta name='viewport' content='width=device-width, initial-scale=1'>
-    <meta name='description' content='Personal project. This area requires sign-in.'>
-    <title>&#955; lisp.micutu.com</title>
-    <link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/@picocss/pico@1.5.13/css/pico.min.css' integrity='sha384-Igjx5rLo1oJuDlq1Ls6uECey1nXahm4j4GoF8ixTon9zxdse6QkdsFelFYk8j7rI' crossorigin='anonymous'>
-    <style>
-        body { display: flex; align-items: center; justify-content: center; height: 100vh; text-align: center; }
-        .card { padding: 2rem; max-width: 420px; }
-    </style>
-</head>
-<body>
-    <div class='card'>
-        <h1>&#955; lisp.micutu.com</h1>
-        <p>Personal project. This area requires sign-in.</p>
-        <a href='/login' role='button'>Sign in</a>
-    </div>
-</body>
-</html>"))
-
-;; Main App UI (authenticated only)
-(defun render-control-center ()
-  (setf (hunchentoot:content-type*) "text/html")
-  (format nil "<!DOCTYPE html>
-<html lang='en' data-theme='dark'>
-<head>
-    <meta charset='UTF-8'>
-    <meta name='robots' content='noindex, nofollow'>
-    <title>Lisp Control Center</title>
-    <link rel='stylesheet' href='https://cdn.jsdelivr.net/npm/@picocss/pico@1.5.13/css/pico.min.css' integrity='sha384-Igjx5rLo1oJuDlq1Ls6uECey1nXahm4j4GoF8ixTon9zxdse6QkdsFelFYk8j7rI' crossorigin='anonymous'>
-    <link rel='stylesheet' href='https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.2/codemirror.min.css' integrity='sha384-zaeBlB/vwYsDRSlFajnDd7OydJ0cWk+c2OWybl3eSUf6hW2EbhlCsQPqKr3gkznT' crossorigin='anonymous'>
-    <link rel='stylesheet' href='https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.2/theme/monokai.min.css' integrity='sha384-05WuhgjXiqmZzcQ3vQRQ39HN356Yqb+SnhvELzFtpwS5b2IlqE8QsOO5LCSJ2znj' crossorigin='anonymous'>
-    <style>
-        .CodeMirror { height: 150px; border-radius: 4px; margin-bottom: 1rem; border: 1px solid #333; }
-        pre#result { background: #1a1a1a; padding: 1rem; border-radius: 4px; min-height: 50px; border: 1px solid #333; white-space: pre-wrap; word-break: break-all; color: #a6e22e; }
-        .func-item { border-bottom: 1px solid #333; padding: 0.5rem 0; }
-        .container { margin-top: 2rem; }
-        .nav-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #444; padding-bottom: 1rem; margin-bottom: 2rem; }
-    </style>
-</head>
-<body>
-    <main class='container'>
-        <div class='nav-header'>
-            <h1 style='margin:0'>λ Lisp Self-Modifying Service</h1>
-            <a href='/logout' role='button' class='secondary outline'>Logout</a>
-        </div>
-        <div class='grid'>
-            <section>
-                <h3>Safe REPL</h3>
-                <textarea id='eval-editor'>(+ 1 2 3)</textarea>
-                <button id='run-btn'>Run Expression</button>
-                <label>Output:</label>
-                <pre id='result'>Ready.</pre>
-            </section>
-            <section>
-                <h3>Redefine Function</h3>
-                <input type='text' id='func-name' placeholder='function-name'>
-                <textarea id='func-editor'>(format nil \"Hello from ~~a\" \"Lisp\")</textarea>
-                <button class='secondary' id='define-btn'>Save & Define</button>
-            </section>
-        </div>
-        <hr>
-        <section id='functions-list'>
-            <h3>Runtime Functions</h3>
-            <div id='functions-container'>Loading...</div>
-        </section>
-    </main>
-    <script src='https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.2/codemirror.min.js' integrity='sha384-oG4CsOtmTEhYO9bKzsYPGRJyqcREeEElY9hokeI8NndemZlK5k6d+0LX0xY5HObE' crossorigin='anonymous'></script>
-    <script src='https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.2/mode/commonlisp/commonlisp.min.js' integrity='sha384-ye4RbMVxAnFR5m3bDEHC/aMjpHeLXp0sfDBS/nlkE/GnpnAngBz7b5ufKgCuadrF' crossorigin='anonymous'></script>
-    <script nonce='~a'>
-        const CSRF = '~a';
-        const evalEditor = CodeMirror.fromTextArea(document.getElementById('eval-editor'), { mode: 'commonlisp', theme: 'monokai', lineNumbers: true });
-        const funcEditor = CodeMirror.fromTextArea(document.getElementById('func-editor'), { mode: 'commonlisp', theme: 'monokai', lineNumbers: true });
-
-        async function doEval() {
-            const res = await fetch('/api/eval', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': CSRF },
-                body: new URLSearchParams({expr: evalEditor.getValue()})
-            });
-            if (res.status === 401) { window.location.href = '/login'; return; }
-            document.getElementById('result').innerText = await res.text();
-        }
-
-        async function doRedefine() {
-            const name = document.getElementById('func-name').value;
-            if (!name) { alert('Name required!'); return; }
-            const res = await fetch('/api/redefine', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'X-CSRF-Token': CSRF },
-                body: new URLSearchParams({name: name, body: funcEditor.getValue()})
-            });
-            if (res.status === 401) { window.location.href = '/login'; return; }
-            alert(await res.text());
-            loadFunctions();
-        }
-
-        document.getElementById('run-btn').addEventListener('click', doEval);
-        document.getElementById('define-btn').addEventListener('click', doRedefine);
-
-        function escapeHtml(unsafe) {
-            return unsafe
-                 .replace(/&/g, '&amp;')
-                 .replace(/</g, '&lt;')
-                 .replace(/>/g, '&gt;')
-                 .replace(/\"/g, '&quot;')
-                 .replace(/'/g, '&#039;');
-        }
-
-        async function loadFunctions() {
-            const res = await fetch('/api/functions');
-            if (res.status === 401) { window.location.href = '/login'; return; }
-            const data = await res.json();
-            const container = document.getElementById('functions-container');
-            container.innerHTML = data.map(f => \"<div class='func-item'><strong>\"+escapeHtml(f.name)+\"</strong>: <code>\"+escapeHtml(f.body)+\"</code></div>\").join('') || 'No custom functions defined.';
-        }
-        loadFunctions();
-    </script>
-</body>
-</html>" *csp-nonce* (ensure-csrf-token)))
-
-(hunchentoot:define-easy-handler (home-page :uri "/") ()
-  (if (hunchentoot:session-value 'authenticated)
-      (render-control-center)
-      (render-public-landing)))
-
-;; API Handlers
-(hunchentoot:define-easy-handler (api-eval :uri "/api/eval") (expr)
-  (check-api-auth)
-  (check-csrf)
-  (setf (hunchentoot:content-type*) "text/plain")
-  (handler-case
-      (progn
-        (when (or (null expr) (> (length expr) *max-input-bytes*))
-          (error "Input exceeds the ~a byte limit." *max-input-bytes*))
-        (let* ((*package* *sandbox-package*)
-               (*read-eval* nil)
-               (form (read-from-string expr))
-               (result (safe-sandbox:safe-eval form))
-               (out (render-result result)))
-          (log-event "evaluations.log" "EVAL ip=~a expr=~s => ~a"
-                     (sanitize-log (client-ip) 64) (sanitize-log expr) (sanitize-log out))
-          out))
-    (sb-ext:timeout () "Error: Evaluation timed out!")
-    (storage-condition () "Error: Resource limit exceeded!")
-    (serious-condition (c) (format nil "Error: ~a" c))))
-
-(hunchentoot:define-easy-handler (api-redefine :uri "/api/redefine") (name body)
-  (check-api-auth)
-  (check-csrf)
-  (setf (hunchentoot:content-type*) "text/plain")
-  (handler-case
-      (progn
-        (when (or (null name) (null body)
-                  (> (length name) *max-name-length*)
-                  (> (length body) *max-input-bytes*))
-          (error "Invalid or oversized input."))
-        (let* ((*package* *sandbox-package*)
-               (*read-eval* nil)
-               (body-form (read-from-string body)))
-          (safe-sandbox:redefine-function name body-form)
-          (log-event "evaluations.log" "REDEFINE ip=~a name=~a"
-                     (sanitize-log (client-ip) 64) (sanitize-log name 64))
-          (format nil "Function '~a' defined successfully." name)))
-    (storage-condition () "Error: Resource limit exceeded!")
-    (serious-condition (c) (format nil "Error: ~a" c))))
-
+  (require-method :post) (check-api-auth) (check-csrf)
+  (hunchentoot:remove-session (hunchentoot:session hunchentoot:*request*))
+  (set-secure-cookie "__Host-lisp-session" "")
+  (hunchentoot:redirect "/" :add-session-id nil))
+(hunchentoot:define-easy-handler (api-practice :uri "/api/practice") ()
+  (require-method :post) (check-origin) (rate-limit "practice" 20 60)
+  (json-response (result-json (run-expression (hunchentoot:post-parameter "expr")))))
+(hunchentoot:define-easy-handler (api-eval :uri "/api/eval") ()
+  (require-method :post) (check-api-auth) (check-csrf) (rate-limit "private-eval" 60 60)
+  (json-response (result-json (run-expression (hunchentoot:post-parameter "expr") t))))
+(hunchentoot:define-easy-handler (api-redefine :uri "/api/redefine") ()
+  (require-method :post) (check-api-auth) (check-csrf) (rate-limit "library-write" 30 60)
+  (let ((d (prepare-definition (hunchentoot:post-parameter "name") (hunchentoot:post-parameter "parameters") (hunchentoot:post-parameter "body"))))
+    (store-definition d) (log-event "FUNCTION-SAVED" (lisp-lab:definition-name d))
+    (json-response (definition-json d))))
+(hunchentoot:define-easy-handler (api-delete :uri "/api/functions/delete") ()
+  (require-method :post) (check-api-auth) (check-csrf) (rate-limit "library-write" 30 60)
+  (delete-definition (hunchentoot:post-parameter "name")) (json-response (obj "ok" t)))
 (hunchentoot:define-easy-handler (api-functions :uri "/api/functions") ()
-  (check-api-auth)
-  (setf (hunchentoot:content-type*) "application/json")
-  (cl-json:encode-json-to-string (safe-sandbox:get-functions)))
+  (require-method :get) (check-api-auth)
+  (json-response (coerce (sort (mapcar #'definition-json (library-snapshot)) #'string< :key #'cdar) 'vector)))
+(hunchentoot:define-easy-handler (healthz :uri "/healthz") ()
+  (require-method :get) (json-response (obj "status" "ok")))
 
-;; App Entry Point
 (defun start-server ()
-  (safe-sandbox:restore-functions)
-  (setf hunchentoot:*session-secret* *session-secret*)
-  ;; Never put the session id in URLs (it would leak via Referer/logs/history).
-  (setf hunchentoot:*rewrite-for-session-urls* nil)
-  ;; Never echo Lisp errors/backtraces to clients (information disclosure).
-  (setf hunchentoot:*show-lisp-errors-p* nil
-        hunchentoot:*show-lisp-backtraces-p* nil)
-  (setf *acceptor* (make-instance 'lisp-acceptor
-                                  :address *bind-address*
-                                  :port *port*
-                                  :access-log-destination (log-path "access.log")
-                                  :message-log-destination (log-path "message.log")))
-  (hunchentoot:start *acceptor*)
-  (format t "Server started on ~a:~a~%" *bind-address* *port*))
-
-(defun main ()
-  (start-server)
-  (loop (sleep 3600)))
-
-;; Loading the file for tests/inspection must not start the listener.
-;; Set LISP_APP_NO_AUTOSTART=1 to load definitions only.
-(unless (config-env "LISP_APP_NO_AUTOSTART")
-  (main))
+  (ensure-directories-exist (log-path "security.log"))
+  (restore-library)
+  (setf hunchentoot:*session-secret* *session-secret* hunchentoot:*session-max-time* 1800
+        hunchentoot:*rewrite-for-session-urls* nil hunchentoot:*show-lisp-errors-p* nil hunchentoot:*show-lisp-backtraces-p* nil)
+  (setf *acceptor* (make-instance 'lisp-acceptor :address *bind-address* :port *port*
+                                  :document-root nil :persistent-connections-p nil :read-timeout 10 :write-timeout 10
+                                  :taskmaster (make-instance 'hunchentoot:one-thread-per-connection-taskmaster
+                                                            :max-thread-count 8 :max-accept-count 12)
+                                  :access-log-destination (log-path "access.log") :message-log-destination (log-path "message.log")))
+  (hunchentoot:start *acceptor*) (format t "Lisp Lab listening on ~a:~d~%" *bind-address* *port*))
+(unless (config-env "LISP_APP_NO_AUTOSTART") (start-server) (loop (sleep 3600)))

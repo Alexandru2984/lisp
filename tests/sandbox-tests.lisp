@@ -1,101 +1,105 @@
-;;;; Regression tests for the safe-sandbox security boundary.
-;;;;
-;;;; Run standalone (no server is started):
-;;;;
-;;;;   LISP_APP_NO_AUTOSTART=1 LISP_AUTH_USER=test \
-;;;;   LISP_AUTH_PASS=test-password LISP_SESSION_SECRET=0123456789abcdef0123456789abcdef \
-;;;;   sbcl --non-interactive --load tests/sandbox-tests.lisp
-;;;;
-;;;; Exits 0 if every test passes, 1 otherwise (CI-friendly).
-
 (in-package :cl-user)
-
-;; Make sure we never start the listener while testing.
-(require :sb-posix)
-(unless (sb-ext:posix-getenv "LISP_APP_NO_AUTOSTART")
-  (sb-posix:setenv "LISP_APP_NO_AUTOSTART" "1" 1))
-
-(load (merge-pathnames "../lisp-app/src/app.lisp"
-                       (or *load-pathname* *default-pathname-defaults*)))
-
+(load (merge-pathnames "../lisp-app/src/app.lisp" *load-truename*))
 (defvar *pass* 0)
 (defvar *fail* 0)
-
 (defmacro check (name form &optional (expected t))
   `(handler-case
        (let ((got ,form))
-         (if (equal got ,expected)
-             (progn (incf *pass*) (format t "  ok   ~a~%" ,name))
-             (progn (incf *fail*) (format t "  FAIL ~a => ~s (expected ~s)~%" ,name got ,expected))))
-     (serious-condition (c)
-       (incf *fail*) (format t "  FAIL ~a => signalled ~a~%" ,name (type-of c)))))
+         (if (equal got ,expected) (incf *pass*)
+             (progn (incf *fail*) (format t "FAIL ~a: ~s expected ~s~%" ,name got ,expected))))
+     (error (c) (incf *fail*) (format t "FAIL ~a: ~a~%" ,name c))))
+(defmacro blocked (name &body body)
+  `(handler-case (progn ,@body (incf *fail*) (format t "FAIL ~a: accepted~%" ,name))
+     (lisp-lab:language-error () (incf *pass*))
+     (error (c) (incf *fail*) (format t "FAIL ~a: wrong error ~a~%" ,name c))))
+(defun run (source &optional defs) (getf (lisp-lab:execute source defs) :result))
 
-(defmacro check-blocked (name &body body)
-  "The body MUST signal a serious-condition (operation rejected / aborted)."
-  `(handler-case
-       (progn ,@body
-              (incf *fail*) (format t "  FAIL ~a => NOT blocked~%" ,name))
-     (serious-condition ()
-       (incf *pass*) (format t "  ok   ~a (blocked)~%" ,name))))
+(check "arithmetic" (run "(+ 1 2 3)") "6")
+(check "rational" (run "(+ 1/2 1/4)") "3/4")
+(check "decimals" (run "(< 1.5 2.5)") "T")
+(check "mapcar" (run "(mapcar (lambda (x) (* x x)) '(1 2 3))") "(1 4 9)")
+(check "quote equality" (run "(equal '(a b) '(a b))") "T")
+(check "let" (run "(let ((x 5)) (cond ((> x 3) :big) (t :small)))") ":BIG")
+(check "parallel let" (run "(let ((x 4)) (let ((x 2) (y x)) y))") "4")
+(check "sequential let" (run "(let* ((x 2) (y (+ x 1))) y)") "3")
+(check "closure" (run "(let ((x 7)) (funcall (lambda (y) (+ x y)) 5))") "12")
+(check "function quote" (run "(mapcar #'1+ '(1 2 3))") "(2 3 4)")
+(check "computed function" (run "((lambda (x) (* x x)) 8)") "64")
+(check "multiple forms" (run "(+ 1 2) (* 3 4)") "12")
+(check "comments" (run (format nil "; hello~%(+ 2 3) ; end")) "5")
+(check "format" (run "(format nil \"~a-~d ~~\" \"x\" 5)") "\"x-5 ~\"")
+(check "stdout" (getf (lisp-lab:execute "(princ \"hello\") (+ 2 3)") :stdout) "hello")
+(check "dotimes" (getf (lisp-lab:execute "(dotimes (x 3) (princ x))") :stdout) "012")
+(check "dolist" (getf (lisp-lab:execute "(dolist (x '(1 2)) (princ x))") :stdout) "12")
+(check "bounded loop" (run "(loop for x from 1 below 5 collect (* x x))") "(1 4 9 16)")
+(check "filter" (run "(filter #'evenp (range 6))") "(0 2 4)")
+(check "reduce" (run "(reduce #'+ '(1 2 3) :initial-value 10)") "16")
+(check "empty reduce" (run "(reduce #'+ nil)") "0")
+(check "apply" (run "(apply #'+ 1 '(2 3))") "6")
+(check "sort" (run "(sort '(3 1 2) #'<)") "(1 2 3)")
+(check "case" (run "(case :a ((:a :b) 42) (t 0))") "42")
+(check "short circuit" (run "(and nil (open \"/etc/passwd\"))") "NIL")
+(check "string concatenate" (run "(concatenate 'string \"hello\" \" lisp\")") "\"hello lisp\"")
 
-(defun run (string)
-  "Evaluate STRING through the exact same pipeline the API uses."
-  (let ((*package* *sandbox-package*) (*read-eval* nil))
-    (safe-sandbox:safe-eval (read-from-string string))))
-
-;; A bait function in CL-USER that must never be reachable from the sandbox.
-(defparameter *pwned* nil)
-(defun cl-user::pwned-probe (s a c at &rest p)
-  (declare (ignore s a c at p)) (setf *pwned* t))
-
-(format t "~%==== safe-sandbox regression tests ====~%")
-
-(format t "-- core evaluation --~%")
-(check "arithmetic"        (run "(+ 1 2 3)") 6)
-(check "mapcar + lambda"   (run "(mapcar (lambda (x) (* x x)) (list 1 2 3))") '(1 4 9))
-(check "let / cond"        (run "(let ((x 5)) (cond ((> x 3) :big) (t :small)))") :big)
-(check "legit format"      (run "(format nil \"~a-~d\" \"x\" 5)") "x-5")
-
-(format t "-- sandbox escapes must be blocked --~%")
-(setf *pwned* nil)
-(check-blocked "format ~/ function-call directive" (run "(format nil \"~/cl-user::pwned-probe/\" 1)"))
-(check "format ~/ did not execute probe" *pwned* nil)
-(check-blocked "format ~? recursive directive"     (run "(format nil \"~?\" \"~a\" (list 1))"))
-(check-blocked "package-prefix call (run-program)" (run "(sb-ext::run-program \"/bin/true\" nil)"))
-(check-blocked "file access (open)"                (run "(open \"/etc/passwd\")"))
-(check-blocked "eval is not exposed"               (run "(eval (list 'print 1))"))
-(check-blocked "read-eval #. is disabled"          (run "#.(+ 1 2)"))
-
-(format t "-- format control-string analysis --~%")
-(check "fcs accepts ~a"     (format-control-safe-p "Hi ~a") t)
-(check "fcs accepts ~5,'0d" (format-control-safe-p "~5,'0d") t)
-(check "fcs accepts ~{~}"   (format-control-safe-p "~{~a~}") t)
-(check "fcs rejects ~/"     (format-control-safe-p "~/x/") nil)
-(check "fcs rejects ~2/x/"  (format-control-safe-p "~2/x/") nil)
-(check "fcs rejects ~?"     (format-control-safe-p "~?") nil)
-
-(format t "-- auth / crypto helpers --~%")
-(check "ct-equal match"     (constant-time-equal "correct horse" "correct horse") t)
-(check "ct-equal mismatch"  (constant-time-equal "correct horse" "correct house") nil)
-(check "ct-equal length"    (constant-time-equal "abc" "abcd") nil)
-(check "random-token len"   (length (random-token 32)) 64)
-(check "random-token uniq"  (not (string= (random-token 16) (random-token 16))) t)
-
-(format t "-- resource / abuse limits --~%")
-(check "output truncation"
-       (let ((s (truncate-output (make-string 200000 :initial-element #\a))))
-         (and (<= (length s) (+ *max-output-bytes* 32)) (search "truncated" s) t)) t)
-(check-blocked "over-long function name"
-  (safe-sandbox:redefine-function (make-string 100 :initial-element #\a) 1 t))
-(check-blocked "cannot redefine a standard CL symbol"
-  (safe-sandbox:redefine-function "car" 1 t))
-(check-blocked "function-count cap"
-  (let ((*max-functions* 3)
-        (*custom-functions* (make-hash-table :test 'equal)))
-    (dotimes (i 5)
-      (safe-sandbox:redefine-function (format nil "f~d" i) 1 t))))
-(let ((*eval-timeout* 1))
-  (check-blocked "CPU timeout on infinite loop" (run "(loop)")))
-
-(format t "~%==== ~d passed, ~d failed ====~%" *pass* *fail*)
+(blocked "confirmed vector escape" (run "(reduce 'funcall #(sb-ext:posix-getenv \"LISP_AUTH_PASS\"))"))
+(blocked "confirmed macro escape" (run "(loop for s being the external-symbols of :sb-ext when (string= (string s) \"POSIX-GETENV\") return (funcall s \"LISP_AUTH_PASS\"))"))
+(blocked "format named call" (run "(format nil \"~/cl-user::pwned/\" 1)"))
+(blocked "format indirect call" (run "(format nil \"~?\" \"~a\" '(1))"))
+(blocked "format huge parameter" (run "(format nil \"~1000000000a\" 1)"))
+(blocked "host eval" (run "(eval '(+ 1 2))"))
+(blocked "host compile" (run "(compile nil '(lambda () 1))"))
+(blocked "host open" (run "(open \"/etc/passwd\")"))
+(blocked "package access" (run "(sb-ext:posix-getenv \"PATH\")"))
+(blocked "reader eval" (run "#.(+ 1 2)"))
+(blocked "reader vector allocation" (run "#1000000000(0)"))
+(blocked "reader cycle" (run "#1=(1 . #1#)"))
+(blocked "reader structure" (run "#S(foo)"))
+(blocked "reader backquote" (run "`(1 2)"))
+(blocked "reader escaped symbol" (run "|cl-user::x|"))
+(blocked "trailing attack" (run "(+ 1 2) #.(+ 3 4)"))
+(blocked "missing parenthesis" (run "(+ 1 2"))
+(blocked "deep parser" (run (concatenate 'string (make-string 100 :initial-element #\() "1" (make-string 100 :initial-element #\)))))
+(blocked "huge integer" (run (make-string 200 :initial-element #\9)))
+(blocked "exponent bomb" (run "(expt 2 1000000000)"))
+(blocked "output bomb" (run "(dotimes (x 1000) (print (range 1000)))"))
+(blocked "loop no limit" (run "(loop)"))
+(blocked "iteration count" (run "(dotimes (x 1000000000) x)"))
+(blocked "redefine wrapper" (run "(defun format (x) x)"))
+(blocked "bad apply" (run "(apply #'list 1)"))
+(blocked "dotted cons" (run "(cons 1 2)"))
+(blocked "divide zero" (run "(/ 1 0)"))
+(blocked "wrong type" (run "(+ 1 \"hello\")"))
+(blocked "empty source" (run " ; only a comment"))
+(let ((lisp-lab:*step-limit* 50))
+  (blocked "step budget" (run "(mapcar (lambda (x) (* x x)) (range 100))")))
+(let ((d (prepare-definition "factorial" "n" "(if (<= n 1) 1 (* n (factorial (1- n))))")))
+  (check "recursive function" (run "(factorial 6)" (list d)) "720")
+  (blocked "recursion depth" (run "(factorial 1000)" (list d))))
+(let ((d (prepare-definition "grow" "x" "(grow (list x x))")))
+  (blocked "recursive allocation" (run "(grow '(1))" (list d))))
+(blocked "reserved name" (prepare-definition "FORMAT" "" "1"))
+(blocked "invalid name" (prepare-definition "a:b" "" "1"))
+(blocked "duplicate params" (prepare-definition "foo" "a A" "1"))
+(blocked "oversized UTF8" (source-check (make-string 6000 :initial-element #\λ)))
+(check "constant time match" (constant-time-equal "same" "same"))
+(check "constant time mismatch" (constant-time-equal "same" "diff") nil)
+(check "random token" (length (random-token)) 64)
+(check "random unique" (not (string= (random-token) (random-token))))
+(check "IP spoof rejected" (plausible-ip-p "1.2.3.4, attacker") nil)
+(check "rate bound" (let ((*rates* (make-hash-table :test 'equal))) (and (take-rate "x" 1 60) (not (take-rate "x" 1 60)))))
+(check "legacy strings intact" (legacy-source "SAFE-SANDBOX::X \"SAFE-SANDBOX::Y\"") "X \"SAFE-SANDBOX::Y\"")
+(let* ((*custom-functions* (make-hash-table :test 'equal))
+       (*data-file* (format nil "/tmp/lisp-lab-state-test-~a.json" (random-token 8))))
+  (unwind-protect
+       (progn
+         (store-definition (prepare-definition "double" "x" "(* x 2)"))
+         (clrhash *custom-functions*) (restore-library)
+         (check "persistence roundtrip" (run "(double 21)" (library-snapshot)) "42")
+         (let ((*max-functions* 1))
+           (blocked "function cap" (store-definition (prepare-definition "extra" "" "1"))))
+         (check "case normalized" (lisp-lab:definition-name (prepare-definition "DOUBLE" "x" "x")) "double")
+         (delete-definition "double") (clrhash *custom-functions*) (restore-library)
+         (check "persistent delete" (hash-table-count *custom-functions*) 0))
+    (when (probe-file *data-file*) (delete-file *data-file*))))
+(format t "~d passed, ~d failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

@@ -65,3 +65,24 @@ implementation or HTTP dependencies are possible. It is not an OS sandbox.
 Process-isolated workers remain necessary for any future native Lisp feature.
 Reverse proxy / tunnel configuration and external rate limiting require their
 own operational verification. No claim of a complete VPS audit is made.
+
+## Stage 1 resolution
+
+Host evaluation, compilation, package lookup and macro expansion have been
+removed from the request execution path. The source reader creates inert name
+records; it cannot invoke Common Lisp reader macros. Execution has a cooperative
+step/time budget, call-depth and allocation limits, bounded numeric magnitude,
+limited list/string sizes and captured output. FORMAT has a small explicit
+implementation. Primitive names cannot be redefined.
+
+HTTP now enforces methods, framing/body/content-type limits before decoding,
+origin checking, login/logout CSRF, cookie-only sessions and private no-store.
+Client identity uses only a trusted loopback proxy's overwritten X-Real-IP.
+Throttles expire and have a maximum entry count, global evaluation admission
+and a two-execution concurrency limit. Definitions are data, use normalized
+names, and are persisted under a lock using atomic rename before memory commit.
+
+74 regression checks pass, including both confirmed escapes. Production has
+not been restarted at this stage. Secret rotation and infrastructure drift are
+operator/deployment concerns tracked separately below; they are not claimed as
+fixed by the interpreter.
