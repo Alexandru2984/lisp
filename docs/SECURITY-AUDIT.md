@@ -1,0 +1,67 @@
+# Security audit — 2026-11-04
+
+Scope: this repository, the running Lisp unit and its Nginx vhost. Read-only
+inspection of production; exploit reproduction used a separate SBCL process
+with dummy credentials. This is a targeted source/configuration audit, not a
+penetration test of all VPS services or Cloudflare account settings.
+
+## Confirmed findings before changes
+
+| Severity | Finding | Evidence / consequence |
+| --- | --- | --- |
+| Critical | Vector literals bypass the AST walker | `(reduce 'funcall #(sb-ext:posix-getenv "LISP_AUTH_PASS"))` returned a dummy secret in isolation. `safe-form-p` accepts every non-cons, non-symbol object. |
+| Critical | LOOP macro resolves packages at expansion/runtime | Iterating external symbols of `:sb-ext` and passing `POSIX-GETENV` to `funcall` returned the same dummy secret. A symbol allowlist does not constrain a host macro's generated code. |
+| High | Shared mutable native image | User `defun`/redefinition can alter sandbox-owned functions, including the FORMAT wrapper; evaluation and authentication share the same image. |
+| High | Allocation/read/render work escapes timeout | Reader expansion, deep input, compilation, big integers, output streams and result rendering can exhaust the listener. Output is truncated only after allocation. |
+| High | Methods and login/logout CSRF | Handler declarations do not enforce POST. Login accepts query credentials; logout is GET; login has no CSRF token. |
+| Medium | Spoofable throttling identity | The app trusts CF-Connecting-IP directly and the fallback trusts forwarded headers. Its failure table has no size/expiry cleanup. |
+| Medium | Persistence corruption/races | Shared hash table is unprotected; superseding the state file is not atomic. Function names differ by case in storage but share a Lisp symbol. |
+| Medium | Private response caching | Authenticated HTML and API responses lack explicit no-store policy. |
+| Medium | Incomplete validation / information exposure | Only the first submitted form is read; errors reveal internal condition details; input cap counts characters, not bytes. |
+| Medium | Deployment/configuration drift | Active service is `lisp-canary`, not the committed `lisp-app` unit. Actual vhost has a separate CSP that blocks the UI's CDN assets. |
+| Medium | Dependency and secret lifecycle | Bootstrap downloads are unpinned; Git history includes the earlier credentials-in-code revision. Historical credentials/session keys require rotation if still used. No live secret values were printed. |
+| Low | UX and operational debt | Admin/login lack viewport metadata; remote editor assets; 112 MB of local logs; no product learning flow or meaningful HTTP/browser tests. |
+
+The original 27 regression tests pass even with both critical escapes present.
+
+## CISO review of the implementation plan
+
+- **Threat model:** elevation of privilege through evaluation (likelihood high,
+  impact critical), resource exhaustion (high/high), credential/session abuse
+  (medium/high). Removing host evaluation is the primary mitigation.
+- **Blast radius:** the old evaluator can expose service environment, saved code,
+  logs and every readable file in the service sandbox. The service runs as the
+  shared `micu` user. systemd restricts writes and privilege gains; a dedicated
+  identity remains desirable. User count, data value and annual expected loss
+  cannot be established from the repo; no invented financial estimates.
+- **Detection:** existing logs have no verified alert/on-call integration. Add
+  a documented rule for authentication failures, evaluation budget failures and
+  service restarts; target a 5-minute operator response after an external alert.
+  Current detection time is unknown.
+- **Response:** see `docs/OPERATIONS.md` for containment, backup, credential
+  rotation and recovery. A local tabletop checks routes denied, data restore,
+  restart and authentication invalidation; this does not prove a live incident
+  response capability.
+- **Regulatory:** applicable obligations depend on actual data processing and
+  jurisdiction; not assessed. Do not collect user profiles or introduce a new
+  external data processor in this release.
+- **Vendors:** existing Cloudflare, analytics host, hosting and Lisp dependency
+  supply chain. No new runtime third-party browser/CDN dependency. DPAs and
+  vendor review status cannot be verified from local files.
+- **Verdict:** mitigate before shipping. Public execution must use the bounded
+  interpreter only. Native Common Lisp stays out of public request paths.
+
+## Sources
+
+- [SBCL timeouts](https://www.sbcl.org/manual/#Timeouts-and-Deadlines):
+  asynchronous unwinding is not a sufficient safety boundary.
+- [Common Lisp reader](https://www.lispworks.com/documentation/HyperSpec/Body/f_rd_rd.htm):
+  the reader constructs objects and depends on reader/package state.
+
+## Residual risks
+
+A bounded interpreter remains application code in the web process: bugs in its
+implementation or HTTP dependencies are possible. It is not an OS sandbox.
+Process-isolated workers remain necessary for any future native Lisp feature.
+Reverse proxy / tunnel configuration and external rate limiting require their
+own operational verification. No claim of a complete VPS audit is made.
