@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#15171e">
+<meta name="csrf-token" content="{{CSRF}}">
+<title>Lisp Lab — A little code. A lot of possibility.</title>
+<meta name="description" content="Explore Lisp in your browser. An interactive playground with bite-size lessons, coding challenges and a library of expressions. Start with one small idea.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/app.css?v=2">
+<script src="/assets/app.js?v=2" defer></script>
+</head><body data-mode="public"><a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header wrap">
+<a class="brand" href="/" aria-label="Lisp Lab home"><span class="brand-symbol">λ</span><span>LISP<span class="muted"> / </span>LAB<span class="brand-dot">.</span></span></a>
+<nav class="header-links" aria-label="Main"><a href="/#learn" class="learn-link">How it works <span aria-hidden="true">↗</span></a><a href="/workspace" class="workspace-link">Workspace <span aria-hidden="true">↗</span></a><button id="theme-btn" class="icon-button" aria-label="Switch color theme" title="Switch color theme">◐</button></nav>
+</header><main id="main" class="wrap"><section class="hero"><div><div class="eyebrow"><span class="status-dot"></span> AN OPEN INVITATION TO THINK DIFFERENTLY</div><h1>Small expressions.<br><span>Big possibilities.</span><span class="hero-star" aria-hidden="true">✳</span></h1><p>A little playground for a powerful language. Write some Lisp,<br class="desktop-only"> follow your curiosity, and see where the parentheses take you.</p></div><div class="hero-note" aria-hidden="true"><div class="note-top"><span>IDEAS, IN MOTION</span><span>↗</span></div><div class="note-code"><span>(</span>think<br><span class="note-indent">'outside-the-box</span><span>)</span></div><div class="note-bottom">NO SETUP. JUST CURIOSITY.</div></div></section><nav class="view-nav" aria-label="Lab sections">
+<button class="view-button active" data-view="playground" aria-current="page">Playground</button>
+<button class="view-button" data-view="learn">Learn <span class="nav-count">06</span></button>
+<button class="view-button" data-view="challenges">Challenges <span class="nav-count">06</span></button>
+<button class="view-button" data-view="snippets">My snippets</button>
+<button class="view-button" data-view="reference">Reference</button>
+</nav>
+<section id="view-playground" class="view-panel" aria-label="Playground">
+<div class="lab-grid">
+<aside class="examples-panel"><div class="section-label">THE IDEA SHELF <span aria-hidden="true">↙</span></div><h2>Start somewhere.</h2><p class="small muted">Pick an expression. Make it yours.</p><label class="sr-only" for="example-search">Search examples</label><input id="example-search" class="search-input" type="search" placeholder="Find an idea…" maxlength="100"><div id="examples-list" class="example-list"><p class="muted">Loading ideas…</p></div><div class="aside-note"><span class="tiny-lambda">λ</span><p>Functions first.<br>Possibilities follow.</p></div></aside>
+<div class="editor-column">
+<div id="challenge-banner" class="challenge-banner" hidden><div><span class="section-label">YOUR CHALLENGE</span><h2 id="challenge-title"></h2><p id="challenge-description"></p><p>Target <code id="challenge-target"></code></p><details><summary>Need a hint?</summary><p id="challenge-hint"></p></details></div><button id="leave-challenge" class="quiet-button">Leave challenge</button></div>
+<div class="editor-window">
+<div class="editor-toolbar"><div class="file-label"><span class="status-dot"></span><span id="file-title">hello.lisp</span><span class="file-tag">LISP</span></div><button id="share-btn" class="editor-tool" title="Create a link to this code">Share ↗</button></div>
+<label class="sr-only" for="code-editor">Lisp code editor</label>
+<div class="code-area"><pre id="line-numbers" class="line-numbers" aria-hidden="true">1</pre><div class="code-stack"><pre id="code-highlight" aria-hidden="true"></pre><textarea id="code-editor" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" maxlength="10000" aria-describedby="editor-help">; A little code. A lot of possibility.
+(format nil "Hello, ~a!" "Lisp")</textarea></div></div>
+<div class="editor-status"><span id="syntax-status">Ready to explore</span><span id="character-count">0 / 10k</span></div>
+</div>
+<div class="run-bar"><span id="editor-help"><kbd>Ctrl</kbd> + <kbd>Enter</kbd> to run <span class="desktop-only">· Tab to indent</span></span><div class="button-row"><button id="inspect-btn" class="quiet-button">Inspect</button><button id="save-snippet" class="quiet-button">Save snippet</button><button id="run-btn" class="primary-button"><span aria-hidden="true">▶</span> Run expression</button></div></div>
+<section class="output-panel" aria-labelledby="output-heading"><div class="output-heading"><h2 id="output-heading"><span class="output-mark">↳</span> Result</h2><div class="output-tools"><span id="result-meta" class="muted small">Waiting for your first run</span><button id="copy-result" class="quiet-button" aria-label="Copy result">Copy</button></div></div><div id="output-feedback" class="feedback" role="status" hidden></div><pre id="result" tabindex="0" aria-live="polite">Your next idea starts with a parenthesis.</pre><div id="stdout-block" hidden><span class="section-label">PRINTED OUTPUT</span><pre id="stdout"></pre></div></section>
+<details id="structure-panel" class="structure-panel" hidden><summary>Expression structure <span class="muted small">· code as data</span></summary><p id="structure-description" class="small muted"></p><div id="structure-tree"></div></details><details class="history-panel"><summary>Recent explorations <span id="history-count" class="muted">0</span></summary><div class="history-actions"><span class="small muted">Stored in this browser</span><button id="clear-history" class="quiet-button">Clear history</button></div><div id="history-list"></div></details>
+</div></div>
+<div class="lab-footnote"><span><span class="status-dot"></span> Powered by Common Lisp</span><span>A bounded learning subset · <button class="text-button" data-view="reference">See what’s supported ↗</button></span></div>
+</section>
+<section id="view-learn" class="view-panel" hidden><div class="view-heading"><div><span class="section-label">A SMALL LEARNING PATH</span><h2>A new way to think.</h2><p>Six short lessons. One very expressive language.</p></div><span id="lesson-progress" class="progress-badge">0 / 6 explored</span></div><div id="lessons-list" class="content-grid"></div></section>
+<section id="view-challenges" class="view-panel" hidden><div class="view-heading"><div><span class="section-label">LEARN BY MAKING</span><h2>Put your parentheses to work.</h2><p>Match each target result. Progress stays in this browser.</p></div><span id="challenge-progress" class="progress-badge">0 / 6 solved</span></div><div id="challenges-list" class="content-grid"></div></section>
+<section id="view-snippets" class="view-panel" hidden><div class="view-heading"><div><span class="section-label">YOUR PERSONAL IDEA SHELF</span><h2>Keep the good ones.</h2><p>Saved on this device. Export a copy to take them with you.</p></div><div class="button-row"><button id="export-snippets" class="secondary-button">Export JSON ↓</button><label for="import-snippets" class="secondary-button file-button">Import ↑</label><input id="import-snippets" type="file" accept="application/json,.json" class="sr-only"></div></div><div id="snippets-list" class="content-grid"></div><p class="small muted">Local storage is shared by people using this browser profile. Clearing browser data removes drafts, snippets and progress.</p></section>
+<section id="view-reference" class="view-panel" hidden><div class="view-heading"><div><span class="section-label">THE LANGUAGE TOOLBOX</span><h2>Small enough to explore.</h2><p>A practical Lisp subset, implemented in Common Lisp.</p></div></div><div class="reference-grid"><article class="content-card"><h3>The shape of an expression</h3><pre>(function argument argument)
+(+ 1 (* 2 3))
+'(a list of data)</pre><p>The last expression is your result. Multiple expressions and semicolon comments are supported.</p><h3>Names & decisions</h3><pre>(let ((x 5)) (+ x 1))
+(if (&gt; x 0) :yes :no)
+(lambda (x) (* x x))</pre><p>Also: LET*, COND, CASE, WHEN, UNLESS, AND, OR, PROGN, FUNCTION, DOTIMES and DOLIST.</p></article><article class="content-card"><h3>Loops, lists & output</h3><pre>(range 1 6)
+(loop for x from 0 below 5
+      collect (* x x))
+(format nil "Hello, ~a" "world")</pre><p>FORMAT supports ~a, ~s, ~d, ~% and ~~. Output to T appears under Printed output. REDUCE accepts :initial-value.</p><h3>Room to experiment</h3><p>10 KB source · 1,000-item sequences · 64-level input nesting · 12,000 public evaluation steps · 16,000-character output. Budget errors include a useful message.</p><p>This learning dialect has proper lists, lexical closures, exact fractions and bounded recursion. Full Common Lisp packages, macros, reader dispatch, mutable globals and native EVAL are unavailable.</p></article></div><article class="content-card primitive-card"><h3>Available functions</h3><div id="primitive-list" class="primitive-list"></div></article></section></main><footer class="site-footer wrap"><span class="footer-brand">λ <strong>Lisp Lab</strong></span><span>Made of small expressions &amp; big ideas.</span><a href="/#learn">Keep exploring ↑</a></footer><div id="toast" role="status" class="toast" hidden></div><dialog id="copy-dialog"><form method="dialog"><h2>Copy your link or text</h2><label for="copy-text">Select and copy</label><textarea id="copy-text" readonly rows="5"></textarea><button class="primary-button">Done</button></form></dialog></body></html>

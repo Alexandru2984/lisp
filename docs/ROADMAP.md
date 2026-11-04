@@ -20,7 +20,8 @@ use a small browser client without a frontend build pipeline.
 - Public Lisp playground with a separate, smaller budget and rate limits.
 - Server-owned examples, short lessons and automatically checked challenges.
 - Parameterized saved functions, search, edit, run and delete in the admin library.
-- Evaluation output, timing and step counts; supported-language reference.
+- Evaluation output, timing and step counts; supported-language reference and
+  interactive expression-tree inspector without execution.
 - A new responsive interface, keyboard shortcuts, light/dark theme, local drafts,
   history, personal snippets, export/import and shareable URL fragments.
 - Accessible controls, visible network failures and useful empty states.
@@ -36,8 +37,8 @@ use a small browser client without a frontend build pipeline.
 ## Next releases (proposals, not implemented promises)
 
 - More lessons: recursion, association lists, symbolic algebra, text processing.
-- A visual S-expression tree and a step-through evaluator built on interpreter
-  events; comparison of recursive and iterative solutions.
+- A step-through evaluator built on interpreter events, extending the shipped
+  S-expression tree; comparison of recursive and iterative solutions.
 - Reproducible notebooks containing prose, code cells and immutable results.
 - Curated daily challenges with opt-in local streaks; no account required.
 - A structured data explorer and plotting of bounded numerical sequences.

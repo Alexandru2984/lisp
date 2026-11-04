@@ -100,7 +100,7 @@
   (declare (ignore request))
   (setf (hunchentoot:header-out :x-content-type-options) "nosniff"
         (hunchentoot:header-out :x-frame-options) "DENY"
-        (hunchentoot:header-out :referrer-policy) "no-referrer"
+        (hunchentoot:header-out :referrer-policy) "same-origin"
         (hunchentoot:header-out :permissions-policy) "geolocation=(), microphone=(), camera=()"
         (hunchentoot:header-out :strict-transport-security) "max-age=31536000"
         (hunchentoot:header-out :cache-control) "no-store"
@@ -265,6 +265,16 @@
   (json-response (coerce (sort (mapcar #'definition-json (library-snapshot)) #'string< :key #'cdar) 'vector)))
 (hunchentoot:define-easy-handler (healthz :uri "/healthz") ()
   (require-method :get) (json-response (obj "status" "ok")))
+
+(load (merge-pathnames "catalog.lisp" *load-truename*))
+
+(hunchentoot:define-easy-handler (static-css :uri "/assets/app.css") ()
+  (require-method :get) (hunchentoot:handle-static-file (merge-pathnames "static/app.css" *app-root*) "text/css; charset=utf-8"))
+(hunchentoot:define-easy-handler (static-js :uri "/assets/app.js") ()
+  (require-method :get) (hunchentoot:handle-static-file (merge-pathnames "static/app.js" *app-root*) "text/javascript; charset=utf-8"))
+
+(hunchentoot:define-easy-handler (favicon :uri "/favicon.svg") ()
+  (require-method :get) (hunchentoot:handle-static-file (merge-pathnames "static/favicon.svg" *app-root*) "image/svg+xml"))
 
 (defun start-server ()
   (ensure-directories-exist (log-path "security.log"))

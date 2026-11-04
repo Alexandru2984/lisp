@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#15171e">
+<meta name="csrf-token" content="{{CSRF}}">
+<title>Sign in — Lisp Lab</title>
+<meta name="robots" content="noindex, nofollow">
+<meta name="description" content="Explore Lisp in your browser. An interactive playground with bite-size lessons, coding challenges and a library of expressions. Start with one small idea.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/app.css?v=2">
+<script src="/assets/app.js?v=2" defer></script>
+</head><body data-mode="login"><a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header wrap">
+<a class="brand" href="/" aria-label="Lisp Lab home"><span class="brand-symbol">λ</span><span>LISP<span class="muted"> / </span>LAB<span class="brand-dot">.</span></span></a>
+<nav class="header-links" aria-label="Main"><a href="/#learn" class="learn-link">How it works <span aria-hidden="true">↗</span></a><a href="/workspace" class="workspace-link">Workspace <span aria-hidden="true">↗</span></a><button id="theme-btn" class="icon-button" aria-label="Switch color theme" title="Switch color theme">◐</button></nav>
+</header><main id="main" class="login-main wrap"><a class="back-link" href="/">← Back to the playground</a><div class="login-layout"><div class="login-intro"><span class="eyebrow">A SPACE FOR YOUR IDEAS</span><h1>Your functions.<br>Your workspace.</h1><p>Sign in to build a persistent library, define functions with parameters, and make this little language your own.</p><div class="login-flourish" aria-hidden="true">(λ)</div></div><section class="login-card"><div class="section-label">WORKSPACE ACCESS</div><h2>Welcome back.</h2><p class="muted">Use your administrator credentials.</p><p id="login-error" class="feedback error" role="alert" hidden>Those credentials didn’t match. Please try again.</p><form action="/do-login" method="post"><input type="hidden" name="csrf" value="{{CSRF}}"><label for="username">Username</label><input id="username" name="username" autocomplete="username" maxlength="128" required><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required><button class="primary-button login-submit">Enter workspace <span aria-hidden="true">↗</span></button></form><p class="small muted">Just exploring? <a href="/">The public playground is open to everyone.</a></p></section></div></main><footer class="site-footer wrap"><span class="footer-brand">λ <strong>Lisp Lab</strong></span><span>Made of small expressions &amp; big ideas.</span><a href="/#learn">Keep exploring ↑</a></footer><div id="toast" role="status" class="toast" hidden></div><dialog id="copy-dialog"><form method="dialog"><h2>Copy your link or text</h2><label for="copy-text">Select and copy</label><textarea id="copy-text" readonly rows="5"></textarea><button class="primary-button">Done</button></form></dialog></body></html>
