@@ -118,7 +118,7 @@
         (hunchentoot:header-out :referrer-policy) "same-origin"
         (hunchentoot:header-out :permissions-policy) "geolocation=(), microphone=(), camera=()"
         (hunchentoot:header-out :strict-transport-security) "max-age=31536000"
-        (hunchentoot:header-out :cache-control) "no-store"
+        (hunchentoot:header-out :cache-control) "no-store, no-transform"
         (hunchentoot:header-out :content-security-policy)
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'")
   (when (or (search "/api/" (hunchentoot:script-name*)) (authenticated-p) (string= (hunchentoot:script-name*) "/login"))

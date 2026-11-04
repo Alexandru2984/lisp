@@ -50,3 +50,10 @@ Canonical and sitemap behavior follows
 and [JavaScript SEO guidance](https://developers.google.com/search/docs/crawling-indexing/javascript/javascript-seo-basics).
 Search Console submission, ranking and crawler access are not guaranteed or
 configured by this repository.
+
+The application sends `Cache-Control: no-store, no-transform`. The latter
+prevents edge HTML modifications (including automatic analytics and JavaScript
+Detections injection) that conflict with the local-script CSP. Origin security
+headers remain intact; WAF/origin-allow rules are unchanged. See Cloudflare's
+[automatic analytics setup](https://developers.cloudflare.com/web-analytics/get-started/)
+and [JavaScript Detections behavior](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/javascript-detections/).

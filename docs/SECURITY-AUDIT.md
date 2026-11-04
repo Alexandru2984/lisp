@@ -114,3 +114,34 @@ CI is configured to repeat the suites, using read-only permissions and pinned
 GitHub actions. A remote Actions run has not been claimed; commits must be
 pushed to trigger it. The lock reproduces existing reviewed packages and does
 not replace an upstream dependency advisory review.
+
+## Production containment and release verification
+
+The release is running at https://lisp.micutu.com. The active unit remains
+`lisp-canary`, now under dedicated system user/group `lisp-lab`, with no sudo
+membership. Code is not writable by that identity; state/log directories are
+0750, regular state/log files 0600, secrets root-owned 0600. Existing systemd
+read-only-filesystem, no-new-privileges, 512 MB memory and 100-task caps remain;
+core dumps are disabled. The session secret was rotated without printing it or
+changing the login password. Private pre-release state/config/log backups were
+created outside the repository in a root-only 0700 release directory.
+
+The installed vhost matches the committed template. Nginx syntax validation and
+reload succeeded, targeted request/connection zones are enabled, duplicate CSP
+and injected analytics were removed, and robots now comes from the Lisp app.
+Logrotate is installed and its dry run passed; logs were not forcibly rotated.
+The existing daily backup timer remains active.
+
+Live end-to-end browser checks through Cloudflare returned HTTP 200, evaluated
+the standard hello example, rendered all six server-side lessons at mobile
+width, and produced no JavaScript/CSP errors or horizontal overflow. Private
+function listing returns 401; an evaluation GET returns 405. The public catalog,
+assets, health, sitemap and robots return their expected responses. Public
+responses show `no-store, no-transform` and one strict application CSP. The
+no-transform directive suppresses conflicting edge script injection without
+adding external origins or inline-script permissions.
+
+The live unit is active under its new UID with zero automatic restarts observed
+at verification. No exploit or resource-exhaustion tests were sent to the live
+service. Remote CI, external alert delivery, Cloudflare account policy and a
+full VPS/package advisory assessment are outside the verified release scope.

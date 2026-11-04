@@ -1,0 +1,11 @@
+/srv/canary/lisp.micutu.com/project/lisp-app/logs/*.log {
+    su lisp-lab lisp-lab
+    daily
+    rotate 14
+    maxsize 10M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}

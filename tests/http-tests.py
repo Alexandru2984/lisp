@@ -80,7 +80,7 @@ class HTTPTests(unittest.TestCase):
         status, headers, body = self.client.request('GET', '/')
         self.assertEqual(status, 200); self.assertIn('Small expressions.', body)
         self.assertIn('viewport', body); self.assertIn("script-src 'self'", headers['Content-Security-Policy'])
-        self.assertEqual(headers['Cache-Control'], 'no-store')
+        self.assertEqual(headers['Cache-Control'], 'no-store, no-transform')
         for path in ['/assets/app.js', '/assets/app.css', '/api/catalog', '/healthz', '/learn', '/sitemap.xml', '/robots.txt', '/social-card.png']:
             self.assertEqual(self.client.request('GET', path)[0], 200, path)
         self.assertEqual(self.client.request('GET', '/workspace')[0], 302)

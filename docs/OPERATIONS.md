@@ -1,6 +1,6 @@
 # Operations and incident response
 
-Actual service: `lisp-canary.service`, loopback port 8093. The repo's standalone
+Actual service: `lisp-canary.service`, dedicated identity `lisp-lab`, loopback port 8093. The repo's standalone
 unit is a template; do not replace the active unit blindly.
 
 ## Before release
@@ -41,3 +41,5 @@ or reopen on restart); validate filesystem ownership before installing. The
 active host already has a daily state backup timer: verify backup age and test
 restore regularly. Avoid storing submitted source in security logs. Local browser
 history/snippets can contain code; clear them on shared devices.
+
+Release verification is recorded in `docs/RELEASE-2026-11-04.md`. Access production logs/state through sudo; their dedicated service ownership intentionally excludes ordinary shared-user reads.
