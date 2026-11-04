@@ -1,6 +1,10 @@
 (in-package :cl-user)
+(require :asdf)
 (eval-when (:load-toplevel :execute)
-  (ql:quickload '(:hunchentoot :alexandria :cl-json) :silent t))
+  (dolist (system '(:hunchentoot :alexandria :cl-json))
+    (if (find-package :ql)
+        (funcall (find-symbol "QUICKLOAD" :ql) system :silent t)
+        (let ((*compile-verbose* nil) (*compile-print* nil)) (asdf:load-system system)))))
 (load (merge-pathnames "../config/config.lisp" *load-truename*))
 (load (merge-pathnames "runtime.lisp" *load-truename*))
 
@@ -92,9 +96,20 @@
 
 (defclass lisp-acceptor (hunchentoot:easy-acceptor) ())
 (defmethod hunchentoot:session-verify :around ((request hunchentoot:request))
-  (if (typep hunchentoot:*acceptor* 'lisp-acceptor)
-      (when (hunchentoot:cookie-in "__Host-lisp-session" request) (call-next-method))
-      (call-next-method)))
+  (unless (typep hunchentoot:*acceptor* 'lisp-acceptor)
+    (return-from hunchentoot:session-verify (call-next-method)))
+  ;; Hunchentoot 1.3.1 deletes an existing session on an invalid signature.
+  ;; A guessed numeric ID must never log somebody else out. Accept cookies
+  ;; only, compare the complete stored token, and leave invalid tokens inert.
+  (let* ((raw (hunchentoot:cookie-in "__Host-lisp-session" request))
+         (token (and raw (<= (length raw) 160) (ignore-errors (hunchentoot:url-decode raw))))
+         (colon (and token (position #\: token))))
+    (when (and colon (<= 1 colon 12) (every #'digit-char-p (subseq token 0 colon)))
+      (let ((session (hunchentoot::get-stored-session (parse-integer token :end colon))))
+        (when (and session (constant-time-equal token (hunchentoot:session-cookie-value session))
+                   (string= (or (hunchentoot:user-agent request) "") (hunchentoot:session-user-agent session)))
+          (setf (slot-value session 'hunchentoot::last-click) (get-universal-time))
+          session)))))
 (defmethod hunchentoot:session-cookie-name ((acceptor lisp-acceptor)) "__Host-lisp-session")
 (defmethod hunchentoot:acceptor-dispatch-request :around ((acceptor lisp-acceptor) request)
   (declare (ignore request))
@@ -135,6 +150,12 @@
              (write-string (cl-json:encode-json-to-string
                             (obj "version" 1 "functions" (coerce (loop for d being the hash-values of table collect (definition-json d)) 'vector))) out)
              (finish-output out))
+           ;; Retain the exact legacy data before the first JSON replacement.
+           (when (and (probe-file *data-file*)
+                      (not (probe-file (concatenate 'string *data-file* ".legacy-backup"))))
+             (with-open-file (in *data-file* :external-format :utf-8)
+               (unless (char= (or (peek-char t in nil) #\{) #\{)
+                 (uiop:copy-file *data-file* (concatenate 'string *data-file* ".legacy-backup")))))
            (uiop:rename-file-overwriting-target temporary *data-file*))
       (when (probe-file temporary) (delete-file temporary)))))
 (defun source-check (source)
@@ -193,13 +214,15 @@
                 (setf (gethash (lisp-lab:definition-name d) *custom-functions*) d))))
           ;; Legacy files are small in this installation. Keep the original file
           ;; unchanged until an authenticated library change commits JSON state.
-          (let ((forms (lisp-lab:parse-source (legacy-source text))))
+          (let* ((lisp-lab::*source-limit* 2500000) (lisp-lab::*parse-node-limit* 300000)
+                 (forms (lisp-lab:parse-source (legacy-source text))))
+            (when (> (length (first forms)) *max-functions*) (error "Legacy library exceeds the function limit."))
             (unless (= (length forms) 1) (error "Invalid legacy state."))
             (dolist (entry (first forms))
               (handler-case
                   (let ((d (prepare-definition (first entry) "" (lisp-lab:render-value (second entry)))))
                     (setf (gethash (lisp-lab:definition-name d) *custom-functions*) d))
-                (lisp-lab:language-error () (log-event "LEGACY-DEFINITION-REJECTED")))))))))
+                (lisp-lab:language-error () (log-event "LEGACY-DEFINITION-REJECTED" (first entry))))))))))
 
 (defun run-expression (source &optional private)
   (source-check source)
@@ -217,10 +240,14 @@
     (loop with start = 0 for pos = (search marker text :start2 start) do
       (write-string text out :start start :end pos)
       (unless pos (return)) (write-string value out) (setf start (+ pos (length marker))))))
+(defun html-escape (value)
+  (with-output-to-string (out)
+    (loop for c across value do
+      (write-string (case c (#\& "&amp;") (#\< "&lt;") (#\> "&gt;") (#\" "&quot;") (#\' "&#39;") (otherwise (string c))) out))))
 (defun render-template (name &optional (csrf ""))
   (setf (hunchentoot:content-type*) "text/html; charset=utf-8")
   (let ((file (merge-pathnames (concatenate 'string "static/" name) *app-root*)))
-    (if (probe-file file) (replace-text (uiop:read-file-string file) "{{CSRF}}" csrf)
+    (if (probe-file file) (replace-text (replace-text (uiop:read-file-string file) "{{CSRF}}" csrf) "{{ORIGIN}}" (html-escape *public-origin*))
         "<!doctype html><html lang='en'><meta name='viewport' content='width=device-width'><title>Lisp Lab</title><h1>Lisp Lab</h1><p>Interactive Common Lisp playground.</p></html>")))
 
 (hunchentoot:define-easy-handler (home-page :uri "/") () (require-method :get) (render-template "index.html"))
@@ -275,6 +302,12 @@
 
 (hunchentoot:define-easy-handler (favicon :uri "/favicon.svg") ()
   (require-method :get) (hunchentoot:handle-static-file (merge-pathnames "static/favicon.svg" *app-root*) "image/svg+xml"))
+
+(hunchentoot:define-easy-handler (social-card :uri "/social-card.svg") ()
+  (require-method :get) (hunchentoot:handle-static-file (merge-pathnames "static/social-card.svg" *app-root*) "image/svg+xml"))
+
+(hunchentoot:define-easy-handler (social-card-png :uri "/social-card.png") ()
+  (require-method :get) (hunchentoot:handle-static-file (merge-pathnames "static/social-card.png" *app-root*) "image/png"))
 
 (defun start-server ()
   (ensure-directories-exist (log-path "security.log"))

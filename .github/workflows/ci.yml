@@ -1,38 +1,49 @@
-name: CI
+name: Lisp Lab checks
 
 on:
   push:
   pull_request:
   workflow_dispatch:
 
-jobs:
-  sandbox-tests:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+permissions:
+  contents: read
 
-      - name: Install SBCL
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-and-browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install SBCL and verified Lisp dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y sbcl
-
-      - name: Install Quicklisp
+          python3 scripts/bootstrap-deps.py
+      - name: Interpreter and HTTP security checks
+        run: scripts/check.sh
+      - name: Install browser test tools
         run: |
-          curl -sSL https://beta.quicklisp.org/quicklisp.lisp -o /tmp/quicklisp.lisp
-          sbcl --non-interactive \
-               --load /tmp/quicklisp.lisp \
-               --eval '(quicklisp-quickstart:install)' \
-               --quit
-
-      - name: Run sandbox regression tests
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Browser journeys and responsive layouts
         env:
-          LISP_APP_NO_AUTOSTART: "1"
-          LISP_AUTH_USER: ci
-          LISP_AUTH_PASS: ci-test-password
-          LISP_SESSION_SECRET: 0123456789abcdef0123456789abcdef0123
-          LISP_DATA_FILE: /tmp/functions.lisp
-          LISP_LOG_DIR: /tmp
-        run: |
-          sbcl --non-interactive \
-               --load "$HOME/quicklisp/setup.lisp" \
-               --load tests/sandbox-tests.lisp
+          SCREENSHOT_DIR: test-results/screenshots
+        run: npm test
+      - name: Upload responsive previews
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: responsive-previews
+          path: test-results/screenshots
+          if-no-files-found: ignore
+          retention-days: 7

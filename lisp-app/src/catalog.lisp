@@ -79,3 +79,19 @@
   (let ((forms (lisp-lab:parse-source (source-check (hunchentoot:post-parameter "expr")))))
     (json-response (obj "forms" (coerce (mapcar #'expression-tree forms) 'vector)
                         "description" "Lists group expressions; leaves are literal values or symbols. Nothing is executed during inspection."))))
+
+(hunchentoot:define-easy-handler (learn-page :uri "/learn") ()
+  (require-method :get)
+  (replace-text (render-template "learn.html") "{{LESSONS}}"
+                (with-output-to-string (out)
+                  (dolist (lesson *lessons*)
+                    (format out "<article class='content-card'><span class='section-label'>~a</span><h2>~a</h2><p>~a</p><pre>~a</pre><a class='secondary-button' href='/#learn'>Try it in the playground ↗</a></article>"
+                            (html-escape (catalog-value lesson "tag")) (html-escape (catalog-value lesson "title"))
+                            (html-escape (catalog-value lesson "text")) (html-escape (catalog-value lesson "code")))))))
+(hunchentoot:define-easy-handler (robots :uri "/robots.txt") ()
+  (require-method :get) (setf (hunchentoot:content-type*) "text/plain; charset=utf-8")
+  (format nil "User-agent: *~%Allow: /~%Disallow: /api/~%Disallow: /logout~%Disallow: /do-login~%Sitemap: ~a/sitemap.xml~%" *public-origin*))
+(hunchentoot:define-easy-handler (sitemap :uri "/sitemap.xml") ()
+  (require-method :get) (setf (hunchentoot:content-type*) "application/xml; charset=utf-8")
+  (format nil "<?xml version='1.0' encoding='UTF-8'?><urlset xmlns='http://www.sitemaps.org/schemas/sitemap/0.9'><url><loc>~a/</loc></url><url><loc>~a/learn</loc></url></urlset>"
+          (html-escape *public-origin*) (html-escape *public-origin*)))

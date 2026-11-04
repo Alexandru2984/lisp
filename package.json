@@ -1,0 +1,11 @@
+{
+  "name": "lisp-lab-checks",
+  "private": true,
+  "scripts": {
+    "test": "node tests/browser-tests.cjs",
+    "test:browser": "node tests/browser-tests.cjs"
+  },
+  "devDependencies": {
+    "playwright": "1.64.1"
+  }
+}

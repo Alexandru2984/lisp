@@ -1,4 +1,6 @@
 (in-package :cl-user)
+(require :sb-posix)
+(sb-posix:setenv "LISP_APP_NO_AUTOSTART" "1" 1)
 (load (merge-pathnames "../lisp-app/src/app.lisp" *load-truename*))
 (defvar *pass* 0)
 (defvar *fail* 0)
@@ -101,5 +103,21 @@
          (delete-definition "double") (clrhash *custom-functions*) (restore-library)
          (check "persistent delete" (hash-table-count *custom-functions*) 0))
     (when (probe-file *data-file*) (delete-file *data-file*))))
+(let* ((*custom-functions* (make-hash-table :test 'equal))
+       (*data-file* (format nil "/tmp/lisp-lab-legacy-test-~a.lisp" (random-token 8)))
+       (backup (concatenate 'string *data-file* ".legacy-backup")))
+  (unwind-protect
+       (progn
+         (with-open-file (out *data-file* :direction :output :if-exists :error)
+           (write-string "((\"legacy\" (SAFE-SANDBOX::FORMAT NIL \"hello\")))" out))
+         (restore-library)
+         (check "legacy migration" (run "(legacy)" (library-snapshot)) "\"hello\"")
+         (store-definition (prepare-definition "new-fn" "" "42"))
+         (check "legacy backup kept" (not (null (probe-file backup))))
+         (check "failed save leaves memory intact"
+                (let ((*data-file* "/proc/lisp-lab-test-forbidden.json"))
+                  (handler-case (progn (store-definition (prepare-definition "failed-fn" "" "99")) nil)
+                    (file-error () (not (gethash "failed-fn" *custom-functions*)))))))
+    (dolist (file (list *data-file* backup)) (when (probe-file file) (delete-file file)))))
 (format t "~d passed, ~d failed.~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

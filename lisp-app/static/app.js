@@ -65,6 +65,7 @@
     return;
   }
 
+  if (!['public', 'private'].includes(mode)) return;
   const editor = $('code-editor');
   let catalog = { examples: [], lessons: [], challenges: [], primitives: [] };
   let selectedExample = 'hello', challenge = null, busy = false, functions = [], editingName = null;
@@ -130,6 +131,9 @@
   document.querySelectorAll('[data-view]').forEach(el => el.addEventListener('click', () => showView(el.dataset.view)));
   function loadCode(source, title = 'exploration.lisp', focus = true) {
     $('structure-panel').hidden = true;
+    $('result').textContent = 'Ready. Run this expression to see the result.';
+    $('result').classList.remove('error'); $('result-meta').textContent = 'Not run yet';
+    $('stdout-block').hidden = true; $('output-feedback').hidden = true;
     editor.value = source; editor.scrollTop = 0; editor.scrollLeft = 0;
     $('file-title').textContent = title; syncEditor(); showView('playground');
     if (focus) { editor.focus({ preventScroll: true }); $('view-playground').scrollIntoView({ block: 'start' }); }
@@ -206,6 +210,7 @@
     $('output-feedback').hidden = true; $('result').classList.remove('error');
     try {
       const result = await api(currentChallenge ? '/api/challenge' : privateMode ? '/api/eval' : '/api/practice', currentChallenge ? { expr: source, id: currentChallenge.id } : { expr: source });
+      if (editor.value !== source || challenge !== currentChallenge) { toast('Previous run completed. Run again to evaluate the current code.'); return; }
       $('result').textContent = result.result;
       $('stdout').textContent = result.stdout;
       $('stdout-block').hidden = !result.stdout;
@@ -287,6 +292,7 @@
       card.append(actions); $('snippets-list').append(card);
     });
   }
+  $('import-trigger').addEventListener('click', () => $('import-snippets').click());
   $('export-snippets').addEventListener('click', () => {
     if (!snippets.length) { toast('Save a snippet before exporting.'); return; }
     const url = URL.createObjectURL(new Blob([JSON.stringify({ version: 1, snippets }, null, 2)], { type: 'application/json' }));

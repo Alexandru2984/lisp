@@ -86,3 +86,31 @@ names, and are persisted under a lock using atomic rename before memory commit.
 not been restarted at this stage. Secret rotation and infrastructure drift are
 operator/deployment concerns tracked separately below; they are not claimed as
 fixed by the interpreter.
+
+## Final application verification
+
+- **77** interpreter, parser, resource and persistence assertions pass.
+- **12** HTTP test scenarios pass against a real isolated server, covering auth,
+  CSRF, methods, byte/body limits, origin checks, both original escapes,
+  throttling spoof attempts, private/public separation, atomic state, SEO and
+  session-forgery behavior.
+- Browser journeys pass for lessons/challenges, expression trees, local snippets
+  and text-safe names, import/export, Unicode share fragments without automatic
+  execution, themes, parameterized functions, secure cookies and logout. Layouts
+  are checked at **320, 375, 390, 768 and 1440 px**.
+- All 21 locked dependency archive URLs respond over HTTPS; the local archives
+  match distribution metadata and their committed SHA-256 values.
+- The active password/session secret do not occur verbatim in reachable source
+  revisions inspected. This does not establish that they were never exposed.
+
+An additional medium-severity issue in Hunchentoot 1.3.1 was confirmed by source
+inspection: a forged cookie with an existing numeric session ID deletes the
+real session. The application now validates cookie-only tokens without deleting
+other sessions; a regression exercises a forgery followed by a valid request.
+Login referrer policy was also corrected after an actual browser showed that
+`no-referrer` can turn a legitimate form's Origin into `null`.
+
+CI is configured to repeat the suites, using read-only permissions and pinned
+GitHub actions. A remote Actions run has not been claimed; commits must be
+pushed to trigger it. The lock reproduces existing reviewed packages and does
+not replace an upstream dependency advisory review.

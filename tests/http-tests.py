@@ -27,7 +27,9 @@ class Client:
         conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=8)
         conn.request(method, path, body, headers)
         response = conn.getresponse()
-        data = response.read().decode()
+        data = response.read()
+        if not response.getheader("Content-Type", "").startswith("image/png"):
+            data = data.decode()
         for key, val in response.getheaders():
             if key.lower() == 'set-cookie':
                 cookie = SimpleCookie(); cookie.load(val)
@@ -51,7 +53,7 @@ class HTTPTests(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix='lisp-lab-http-')
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0)); cls.port = sock.getsockname()[1]
-        setup = os.environ.get('QUICKLISP_SETUP', str(Path.home() / 'quicklisp/setup.lisp'))
+        setup = os.environ.get('LISP_SETUP', os.environ.get('QUICKLISP_SETUP', str(ROOT / '.deps/setup.lisp')))
         env = {**os.environ, 'LISP_AUTH_USER': 'test', 'LISP_AUTH_PASS': 'test-password-123',
                'LISP_SESSION_SECRET': '0123456789abcdef0123456789abcdef', 'LISP_PORT': str(cls.port),
                'LISP_DATA_FILE': cls.temp.name + '/functions.json', 'LISP_LOG_DIR': cls.temp.name,
@@ -79,7 +81,7 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(status, 200); self.assertIn('Small expressions.', body)
         self.assertIn('viewport', body); self.assertIn("script-src 'self'", headers['Content-Security-Policy'])
         self.assertEqual(headers['Cache-Control'], 'no-store')
-        for path in ['/assets/app.js', '/assets/app.css', '/api/catalog', '/healthz']:
+        for path in ['/assets/app.js', '/assets/app.css', '/api/catalog', '/healthz', '/learn', '/sitemap.xml', '/robots.txt', '/social-card.png']:
             self.assertEqual(self.client.request('GET', path)[0], 200, path)
         self.assertEqual(self.client.request('GET', '/workspace')[0], 302)
     def test_methods_and_auth(self):
@@ -88,6 +90,17 @@ class HTTPTests(unittest.TestCase):
         for path in ['/api/eval', '/api/redefine', '/api/functions/delete']:
             self.assertEqual(self.client.request('POST', path, {'expr': '(+ 1 2)'})[0], 401, path)
         self.assertEqual(self.client.request('GET', '/api/functions')[0], 401)
+    def test_seo(self):
+        _, headers, body = self.client.request('GET', '/')
+        self.assertNotIn('X-Robots-Tag', headers); self.assertIn('rel="canonical"', body)
+        _, _, body = self.client.request('GET', '/learn')
+        self.assertIn('Everything starts with an expression', body)
+        self.assertNotIn('{{LESSONS}}', body)
+        _, _, body = self.client.request('GET', '/sitemap.xml')
+        import xml.etree.ElementTree as ET
+        entries = ET.fromstring(body).findall('{http://www.sitemaps.org/schemas/sitemap/0.9}url')
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(self.client.request('GET', '/login')[1]['X-Robots-Tag'], 'noindex, nofollow')
     def test_login_csrf(self):
         self.assertEqual(self.client.request('POST', '/do-login', {'username': 'test', 'password': 'test-password-123'})[0], 403)
         _, headers, _ = self.client.request('GET', '/login')
@@ -104,6 +117,17 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(json.loads(self.client.request('GET', '/api/functions')[2]), [])
         self.assertEqual(self.client.request('POST', '/logout', {'csrf': token})[0], 302)
         self.assertEqual(self.client.request('GET', '/api/functions')[0], 401)
+    def test_forged_cookie_does_not_revoke_valid_session(self):
+        self.client.login()
+        cookie = self.client.cookies['__Host-lisp-session']
+        from urllib.parse import unquote
+        session_id = unquote(cookie).split(':', 1)[0]
+        forged = Client(self.port, '192.0.2.250')
+        forged.cookies['__Host-lisp-session'] = session_id + ':invalid'
+        self.assertEqual(forged.request('GET', '/api/functions')[0], 401)
+        self.assertEqual(self.client.request('GET', '/api/functions')[0], 200)
+        replay = Client(self.port, '192.0.2.251')
+        self.assertEqual(replay.request('GET', '/api/functions?' + urlencode({'__Host-lisp-session': cookie}))[0], 401)
     def test_public_isolation_and_examples(self):
         _, _, raw = self.client.request('GET', '/api/catalog'); catalog = json.loads(raw)
         self.assertEqual(len(catalog['lessons']), 6)

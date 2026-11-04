@@ -1,81 +1,77 @@
-# Security Model
+# Security model
 
-This service evaluates **untrusted Common Lisp** submitted over HTTP. That is a
-hostile feature by design, so security is treated as the primary requirement,
-not an afterthought. This document describes the threat model, the controls in
-place, and the limitations that remain.
+The previous native-evaluation sandbox had two confirmed routes to host
+capabilities despite its symbol allowlist. See the dated
+[audit](docs/SECURITY-AUDIT.md). **The application now interprets a bounded Lisp
+subset. It never passes submitted code to host EVAL, COMPILE or macro expansion.**
 
-## Threat model
+## Trust boundary
 
-| Actor | Capability | Goal |
-|-------|-----------|------|
-| Anonymous internet user | Reach the public endpoint | Bypass auth, RCE, read host files, DoS |
-| Authenticated admin | Submit arbitrary Lisp to the REPL | Escape the sandbox, run shell commands, read/write the filesystem |
-| Compromised CDN | Serve modified JS/CSS | Inject script into the admin's browser |
+Public input reaches a custom reader that constructs inert word records and
+ordinary bounded data. No user symbol is interned or resolved against a host
+package. Built-ins dispatch through explicit code; higher-order calls always
+return to the interpreter. Unknown forms and reader dispatch fail closed.
+Lambdas/recursion use interpreter closures; persisted definitions remain data.
 
-**Trust boundary:** everything inside the SBCL image is privileged. The job of
-the sandbox is to ensure that text arriving from the network can never reach
-that privilege.
+The reader limits source, nodes and nesting before evaluation. Execution checks
+a cooperative step/time budget, recursion, cumulative data cost, numeric size,
+sequence length and printed output. Rendering is bounded during construction.
+Two execution slots, fixed-window per-client/global throttles and bounded HTTP
+threads limit aggregate work. This is defense in depth, not formal verification
+or an OS boundary. Future native Lisp requires disposable isolated workers.
 
-## Controls
+## Authentication and HTTP
 
-### Authentication & sessions
-- Credentials and the session-signing secret are read from the environment and
-  never committed. The service **fails closed** if they are missing or weak.
-- Constant-time credential comparison; both username and password are always
-  checked (no timing oracle).
-- Per-IP login throttling (real client IP via Cloudflare/Nginx headers).
-- Session cookie is `HttpOnly; Secure; SameSite=Strict`; the session id is
-  rotated on login (anti-fixation) and never placed in URLs.
+- Mandatory environment secrets, constant-time string comparison, bounded login
+  rate limits, no credential defaults and no credentials in query handlers.
+- Login uses a secure host-only double-submit cookie; private changes and logout
+  require a synchronizer CSRF token. Supplied cross-origin Origin is rejected.
+- Cookie-only sessions: Secure, HttpOnly, SameSite=Strict, 30-minute idle expiry,
+  regeneration at login and invalidation at logout/restart. Invalid signatures
+  do not delete a different user's session. The session adapter is tested against
+  the locked Hunchentoot version and must be reviewed during upgrades.
+- Mutations require POST and form encoding. Framing and body-size limits are
+  checked before parameter decoding. Unsupported transfer framing is rejected;
+  the proxy should normalize inbound bodies.
+- The app trusts X-Real-IP only from configured loopback proxies. Nginx must
+  overwrite it; raw CF-Connecting-IP and X-Forwarded-For are never identities.
+- All responses default to no-store; private pages/APIs have noindex. Strict CSP
+  uses only local scripts/styles, denies framing, objects, foreign form targets
+  and base tags. No inline handlers, CDN scripts or injected analytics.
+- Internal errors use a generic response; source and credentials are absent
+  from security events. Expected language errors remain useful to learners.
 
-### The sandbox (defense in depth)
-1. **Symbol whitelist** — user code is read into a package that imports only a
-   small, audited set of safe `CL` symbols. No `eval`, no file/stream/process
-   primitives, no `make-array`.
-2. **AST walker** — every symbol in the parsed form is verified to resolve to
-   the sandbox package or to keywords; this blocks package-prefix attacks such
-   as `(sb-ext:run-program ...)`.
-3. **`*read-eval*` is disabled** everywhere code is read, so `#.` cannot run at
-   read time (including when restoring persisted functions).
-4. **`format` is wrapped** — `cl:format` is *not* exposed. The wrapper rejects
-   the `~/name/` (arbitrary function call by name from the control string) and
-   `~?` (recursive) directives, which otherwise bypass the symbol whitelist.
-   This was a real, confirmed escape and is covered by a regression test.
-5. **Resource limits** — input size cap, CPU timeout, bounded result rendering
-   (`*print-length*`/`*print-level*`/`*print-circle*` + byte cap), a cap on the
-   number and name-length of stored functions.
+## Persistence / browser storage
 
-### Transport & browser
-- Strict `Content-Security-Policy` with a per-request nonce for the single
-  inline script; CDN origins are explicitly allowlisted.
-- Subresource Integrity (`sha384`) on every CDN asset, pinned to exact versions.
-- `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: no-referrer`, `Permissions-Policy`, and HSTS.
-- CSRF synchronizer token required on state-changing API calls.
-- App binds to `127.0.0.1` only — the public surface must traverse the reverse
-  proxy / Cloudflare; the origin port cannot be hit directly.
+Library operations use one mutex, normalize names, reserve primitive names and
+cap function/parameter counts. A new file is written completely then renamed
+before the in-memory table is replaced. Legacy state gets a backup before its
+first replacement. Atomic rename protects against partial writes; fsync-based
+power-loss durability and distributed locking are not implemented. A single
+application process owns the state.
 
-### Host containment (systemd)
-- Runs under `NoNewPrivileges`, `ProtectSystem=strict` (only `logs/` and
-  `data/` writable), `ProtectHome=read-only`, `PrivateTmp`, `PrivateDevices`,
-  `SystemCallFilter=@system-service`, and friends.
-- `--dynamic-space-size` is bounded below the cgroup `MemoryMax`, with
-  `CPUQuota` and `TasksMax` caps.
+Drafts, snippets, history, progress and theme preferences live in the browser.
+Do not use a shared profile for sensitive code. Share URLs contain source in the
+fragment; reviewing/copying a link shares that code. Imports are schema/size
+checked, rendered as text and require an explicit run action.
 
-## Known limitations
+## Host and supply chain
 
-- **Heap-allocation DoS.** A tight allocation loop (e.g. `(loop ... collect x)`)
-  can exhaust the bounded Lisp heap faster than SBCL can run a recovery handler,
-  causing the process to exit. This is only reachable by an authenticated admin,
-  is bounded by `--dynamic-space-size` (it cannot consume the host), and the
-  service auto-restarts within ~2s. **Recommended hardening:** run each
-  evaluation in a short-lived child process with its own `RLIMIT_AS`/`RLIMIT_CPU`
-  so a crash never touches the listener. Tracked as future work.
-- The in-process symbol whitelist is necessarily an allowlist; new escapes are
-  possible if the import list grows carelessly. Keep the list minimal and add a
-  regression test for every capability added.
+Use a dedicated unprivileged service identity, read-only code, writable state/
+logs/cache only, NoNewPrivileges, systemd resource limits and loopback binding.
+The provided Nginx configuration adds request/connection limits and relies on
+the existing Cloudflare-origin allow map. Logrotate and daily state backups are
+separate host controls; verify installation and restore regularly.
+
+Dependency archives are HTTPS/SHA-256 locked; browser checks are dev-only and
+production has no Node dependency. Pinning reproduces a reviewed version; it
+does not assert that every dependency is vulnerability-free. Update the lock,
+review upstream advisories and rerun all checks before upgrades. Never add
+secrets to Git, even temporarily. Credentials from historical commits must be
+rotated if reused; removing them from the working tree is insufficient.
 
 ## Reporting
 
-Found something? Open a private security advisory on the GitHub repository, or
-email the maintainer. Please do not file public issues for exploitable bugs.
+Send reproducible findings privately to the repository maintainer or via a
+private GitHub security advisory. Do not post live secrets or exploit details
+in a public issue. [Incident response and recovery](docs/OPERATIONS.md).

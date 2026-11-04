@@ -17,6 +17,8 @@
 (defstruct closure parameters forms environment)
 (defstruct definition name parameters source forms)
 (defstruct budget (steps 0) (nodes 0) (output "") start)
+(defparameter *source-limit* 10000)
+(defparameter *parse-node-limit* 3000)
 (defparameter *step-limit* 30000)
 (defparameter *time-limit* 1)
 (defparameter *output-limit* 16000)
@@ -60,7 +62,7 @@
 
 (defun parse-source (source)
   "Read only lists, quotes, strings, numbers and inert word records. No CL reader."
-  (unless (and (stringp source) (<= 1 (length source) 10000))
+  (unless (and (stringp source) (<= 1 (length source) *source-limit*))
     (reject "Source must contain 1–10,000 characters."))
   (let ((i 0) (n (length source)) (nodes 0))
     (labels ((peek () (and (< i n) (char source i)))
@@ -89,7 +91,7 @@
                      ((and (not slash) (not dot)) (values (parse-integer s) t))))))
              (read-one (depth)
                (when (> depth 64) (reject "Source nesting is limited to 64 levels."))
-               (when (> (incf nodes) 3000) (reject "Source has too many nodes."))
+               (when (> (incf nodes) *parse-node-limit*) (reject "Source has too many nodes."))
                (skip)
                (unless (peek) (reject "Unexpected end of source."))
                (case (peek)
