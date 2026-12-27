@@ -8,7 +8,15 @@ server {
 
     access_log /var/log/nginx/lisp-canary.access.log;
     error_log /var/log/nginx/lisp-canary.error.log warn;
-    return 301 https://$host$request_uri;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/letsencrypt;
+        default_type "text/plain";
+        try_files $uri =404;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
 }
 
 server {
