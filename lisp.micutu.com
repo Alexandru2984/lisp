@@ -6,7 +6,8 @@ server {
     listen [::]:80;
     server_name lisp.micutu.com;
 
-    access_log /var/log/nginx/lisp-canary.access.log;
+    access_log /var/log/nginx/lisp-canary.access.log combined_private;
+    access_log /var/log/nginx/vhost-access.log vhost_extended;
     error_log /var/log/nginx/lisp-canary.error.log warn;
     location ^~ /.well-known/acme-challenge/ {
         root /var/www/letsencrypt;
@@ -25,7 +26,8 @@ server {
     http2 on;
     server_name lisp.micutu.com;
 
-    access_log /var/log/nginx/lisp-canary.access.log;
+    access_log /var/log/nginx/lisp-canary.access.log combined_private;
+    access_log /var/log/nginx/vhost-access.log vhost_extended;
     error_log /var/log/nginx/lisp-canary.error.log warn;
     server_tokens off;
     client_max_body_size 32k;
